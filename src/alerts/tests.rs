@@ -179,6 +179,16 @@ async fn fake_slack() -> (String, Slack) {
 }
 
 fn put(state: &State, q: u64, c: Counts) {
+    // In the first quarter of a UTC day, the last quarter is yesterday's: a
+    // check rolls it into the day's file, and rolling adds to what is there.
+    // Take it out of that file, so the quarter says only what is put now.
+    let day = format!("counts/d{}.json", q / QUARTERS_PER_DAY);
+    if let Some(mut file) = state.read(&day) {
+        if let Some(quarters) = file["quarters"].as_object_mut() {
+            quarters.remove(&(q % QUARTERS_PER_DAY).to_string());
+        }
+        state.write(&day, &file).unwrap();
+    }
     let mut sites = BySite::new();
     sites.insert(String::new(), c);
     state
