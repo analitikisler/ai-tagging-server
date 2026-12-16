@@ -124,9 +124,10 @@ const US_STATES = {
   westvirginia: 'wv', wisconsin: 'wi', wyoming: 'wy',
 };
 // Meta's own parameter library gives a Canadian province its two-letter
-// code as well ("British Columbia" is bc, "Québec" is qc), so the Meta tag
-// asks for that with `canada`. The names are read as provinces unless the
-// visitor's country is known to be another one.
+// code as well ("British Columbia" is bc, "Québec" is qc), and Pinterest
+// asks for a state as a two-letter code whatever the country, so the Meta
+// and Pinterest tags ask for that with `canada`. The names are read as
+// provinces unless the visitor's country is known to be another one.
 const CA_PROVINCES = {
   alberta: 'ab', britishcolumbia: 'bc', manitoba: 'mb', newbrunswick: 'nb', newfoundlandandlabrador: 'nl',
   northwestterritories: 'nt', novascotia: 'ns', nunavut: 'nu', ontario: 'on', princeedwardisland: 'pe',
