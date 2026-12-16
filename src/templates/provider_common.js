@@ -86,6 +86,18 @@ const hashExact = (v) => {
 const lettersOnly = (s) => s.replace(/[^\p{L}\p{N}]/gu, '');
 // A city.
 const hashPlace = (v) => hashAs(v, lettersOnly);
+// A city for Meta, as Meta's own parameter library brings it to form: only
+// the letters a to z and digits are kept, then lower-cased, so "München"
+// is mnchen, "Şanlıurfa" is anlurfa and "İzmir" is zmir (the letter goes,
+// it is not turned into its plain form). What is left has to start with a
+// letter; a city written in another script leaves nothing and is not sent.
+const hashCityLatin = (v) => {
+  if (v === undefined || v === null || v === '') return undefined;
+  const s = makeString(v).trim();
+  if (isHash(s.toLowerCase())) return s.toLowerCase();
+  const n = s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  return /^[a-z]/.test(n) ? sha256Sync(n, { outputEncoding: 'hex' }) : undefined;
+};
 // A country as the platforms take it: the two letters of ISO 3166-1, lower
 // case ("DE" is de; "UK" is gb, its ISO code). Anything else, such as a
 // country's name, gives '' and is not sent: its hash would match nothing.
