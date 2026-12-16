@@ -60,6 +60,9 @@ jobs:
         run: node --input-type=module -e "import('./deploy/cloudflare/worker.js').then((m) => { if (typeof m.default.fetch !== 'function') process.exit(1); })"
       - name: Test the Cloudflare Worker
         run: node --test deploy/cloudflare/worker.test.mjs
+      # Against a stand-in for gcloud: the commands the deploy script would run.
+      - name: Test the deploy script
+        run: node --test deploy/cloud-run.test.mjs
 
   docker:
     runs-on: ubuntu-latest

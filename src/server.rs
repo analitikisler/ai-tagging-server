@@ -1553,6 +1553,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: Some(drafts),
         };
         let app = App {

@@ -211,7 +211,7 @@ impl ServiceAccount {
 }
 
 /// The bytes of a PEM block such as "-----BEGIN PRIVATE KEY-----".
-fn pem_der(pem: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn pem_der(pem: &str) -> Result<Vec<u8>, String> {
     let body: String = pem
         .lines()
         .map(str::trim)

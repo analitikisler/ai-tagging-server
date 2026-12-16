@@ -14,6 +14,7 @@ mod integrations;
 mod metrics;
 mod mpv1;
 mod mpv2;
+mod oidc;
 mod permissions;
 mod replay;
 mod request;
@@ -365,6 +366,29 @@ async fn main() {
         eprintln!("CHECK_TOKEN must be at least 16 characters");
         std::process::exit(1);
     }
+    // A scheduler that signs its requests as a Google service account needs
+    // no token of the server's: both the account and the audience its tokens
+    // are for must be named.
+    let check_identity = match (
+        secret_env("CHECK_SERVICE_ACCOUNT"),
+        secret_env("CHECK_AUDIENCE"),
+    ) {
+        (None, None) => None,
+        (Some(email), Some(audience)) => match oidc::Verifier::google(&email, &audience) {
+            Ok(v) => Some(Arc::new(v)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("CHECK_SERVICE_ACCOUNT and CHECK_AUDIENCE go together: set both or neither");
+            std::process::exit(1);
+        }
+    };
+    if let Some(v) = check_identity.as_ref().filter(|_| admin_token.is_some()) {
+        tracing::info!("alert checks: accepted with {}", v.describe());
+    }
     let alerts = Arc::new(alerts::Alerts::new(
         state.clone(),
         history.clone(),
@@ -414,6 +438,7 @@ async fn main() {
         history: history.clone(),
         alerts: alerts.clone(),
         check_token,
+        check_identity,
         pool: pool.clone(),
         drafts: match &target {
             Target::Single(f) => Some(f.clone()),
