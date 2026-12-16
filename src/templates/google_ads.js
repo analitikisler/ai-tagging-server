@@ -117,7 +117,8 @@ const click = () => {
 };
 
 // Enhanced conversions: Google wants e-mail trimmed and lower-cased, with the
-// dots before @ taken out for Gmail, and phone numbers in E.164 (with +).
+// dots before @ and a "+tag" taken out for Gmail, and phone numbers in E.164
+// (with +).
 const googleEmail = (v) => {
   if (v === undefined || v === null || v === '') return undefined;
   let s = makeString(v).trim().toLowerCase();
@@ -125,7 +126,7 @@ const googleEmail = (v) => {
   const at = s.indexOf('@');
   if (at > 0) {
     const domain = s.substring(at + 1);
-    if (domain === 'gmail.com' || domain === 'googlemail.com') s = s.substring(0, at).split('.').join('') + '@' + domain;
+    if (domain === 'gmail.com' || domain === 'googlemail.com') s = s.substring(0, at).split('.').join('').split('+')[0] + '@' + domain;
   }
   return sha256Sync(s, { outputEncoding: 'hex' });
 };
@@ -164,7 +165,7 @@ fetchExtra((x) => {
   if (email) ids.push({ emailAddress: email });
   if (phone) ids.push({ phoneNumber: phone });
   // An address counts only whole: both names, the country and the postcode.
-  const country = x.country ? makeString(x.country).trim().toUpperCase() : '';
+  const country = countryCode(x.country).toUpperCase();
   if (x.first_name && x.last_name && country.length === 2 && x.zip) {
     ids.push({ address: { givenName: hash(x.first_name), familyName: hash(x.last_name), regionCode: country, postalCode: makeString(x.zip).trim() } });
   }

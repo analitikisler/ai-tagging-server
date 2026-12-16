@@ -54,7 +54,7 @@ const hashPhone = (v) => {
   const digits = phoneDigits(s);
   return digits ? sha256Sync(digits, { outputEncoding: 'hex' }) : undefined;
 };
-// TikTok, X and Google match on the E.164 number, with its plus:
+// TikTok, Reddit, X and Google match on the E.164 number, with its plus:
 // "+491701234567".
 const hashPhoneE164 = (v) => {
   if (v === undefined || v === null || v === '') return undefined;
@@ -73,9 +73,50 @@ const hashAs = (v, normalise) => {
   const n = normalise(s);
   return n ? sha256Sync(n, { outputEncoding: 'hex' }) : undefined;
 };
-// A city or a state: lower case, letters and digits only, so "New York",
-// "new-york" and "St. Louis" are newyork and stlouis.
-const hashPlace = (v) => hashAs(v, (s) => s.replace(/[^\p{L}\p{N}]/gu, ''));
+// An id of the site's own for a platform that hashes it as it is written
+// (TikTok): trimmed, but "Ab1" and "ab1" stay two ids.
+const hashExact = (v) => {
+  if (v === undefined || v === null || v === '') return undefined;
+  const s = makeString(v).trim();
+  if (isHash(s.toLowerCase())) return s.toLowerCase();
+  return s ? sha256Sync(s, { outputEncoding: 'hex' }) : undefined;
+};
+// Lower case, letters and digits only: "New York", "new-york" and
+// "St. Louis" are newyork and stlouis.
+const lettersOnly = (s) => s.replace(/[^\p{L}\p{N}]/gu, '');
+// A city.
+const hashPlace = (v) => hashAs(v, lettersOnly);
+// A country as the platforms take it: the two letters of ISO 3166-1, lower
+// case ("DE" is de; "UK" is gb, its ISO code). Anything else, such as a
+// country's name, gives '' and is not sent: its hash would match nothing.
+const countryCode = (v) => {
+  const s = v === undefined || v === null ? '' : makeString(v).trim().toLowerCase();
+  if (s === 'uk') return 'gb';
+  return /^[a-z]{2}$/.test(s) ? s : '';
+};
+const hashCountry = (v) => hashAs(v, countryCode);
+// A state. Meta, Pinterest and Snapchat match a US state on its two-letter
+// code, so "New York" and "new-york" are ny; other regions are their name
+// in lower case, letters and digits only ("Nordrhein-Westfalen" is
+// nordrheinwestfalen). The names are read as US states unless the visitor's
+// country is known to be another one.
+const US_STATES = {
+  alabama: 'al', alaska: 'ak', arizona: 'az', arkansas: 'ar', california: 'ca', colorado: 'co',
+  connecticut: 'ct', delaware: 'de', districtofcolumbia: 'dc', florida: 'fl', georgia: 'ga', hawaii: 'hi',
+  idaho: 'id', illinois: 'il', indiana: 'in', iowa: 'ia', kansas: 'ks', kentucky: 'ky', louisiana: 'la',
+  maine: 'me', maryland: 'md', massachusetts: 'ma', michigan: 'mi', minnesota: 'mn', mississippi: 'ms',
+  missouri: 'mo', montana: 'mt', nebraska: 'ne', nevada: 'nv', newhampshire: 'nh', newjersey: 'nj',
+  newmexico: 'nm', newyork: 'ny', northcarolina: 'nc', northdakota: 'nd', ohio: 'oh', oklahoma: 'ok',
+  oregon: 'or', pennsylvania: 'pa', rhodeisland: 'ri', southcarolina: 'sc', southdakota: 'sd',
+  tennessee: 'tn', texas: 'tx', utah: 'ut', vermont: 'vt', virginia: 'va', washington: 'wa',
+  westvirginia: 'wv', wisconsin: 'wi', wyoming: 'wy',
+};
+const hashState = (v, country) => hashAs(v, (s) => {
+  const name = lettersOnly(s);
+  const where = countryCode(country);
+  const code = !where || where === 'us' ? US_STATES[name] : undefined;
+  return typeof code === 'string' ? code : name;
+});
 // A postcode: lower case, no spaces and no dashes ("M1 1AE" is m11ae,
 // "00-950" is 00950), and the five digits of a US ZIP+4 ("94035-1234" is
 // 94035).
@@ -83,9 +124,11 @@ const hashZip = (v) => hashAs(v, (s) => {
   const z = s.replace(/\s/g, '');
   return /^\d{5}-\d{4}$/.test(z) ? z.substring(0, 5) : z.replace(/-/g, '');
 });
-// A name for Meta, which wants no punctuation: "O'Brien" is obrien and
-// "Anne-Marie" is annemarie; the space in "Mary Jane" stays.
-const hashName = (v) => hashAs(v, (s) => s.replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim());
+// A name for Meta and Snapchat, which want no punctuation: "O'Brien" is
+// obrien, "Anne-Marie" is annemarie and "Mary Jane" is maryjane (Meta's own
+// parameter library takes the space out too). Letters beyond a to z stay:
+// "Valéry" is valéry.
+const hashName = (v) => hashAs(v, lettersOnly);
 const clean = (obj) => {
   const out = {};
   Object.keys(obj).forEach((k) => {

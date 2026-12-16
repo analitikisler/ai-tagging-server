@@ -8,7 +8,7 @@ This guide covers, for each platform, where to find the credentials, what to ent
 
 - **Consent.** A tag sends only when the hit grants both `ad_storage` and `ad_user_data` (read from `gcd`, with `gcs` as the fallback for ad storage). A denied signal skips the event with `consent:<signal>=denied`. A hit with no signals is skipped with `consent:<signal>=missing`, unless "Send when the hit has no consent signals" is on. That switch is meant for sites without Consent Mode and for Shopify orders, and it never sends a visitor who denied consent.
 - **Event names.** Each platform has its own event names, and GA4 events are mapped to them. An event with no mapping is skipped with `unmapped_event`.
-- **Matching.** Emails, phone numbers, names and addresses are brought to the form each platform matches on (lower case; phone numbers as digits with the country code first; cities and states without spaces or punctuation; postcodes without spaces or dashes) and hashed (SHA-256) before they leave the server. A phone number without a country code is matched only when "Country code for phone numbers without one" is set under Enrichment. Enrichment-endpoint answers and Shopify order `user_data` are used when present.
+- **Matching.** Emails, phone numbers, names and addresses are brought to the form each platform matches on (lower case; phone numbers as digits with the country code first; cities without spaces or punctuation; US states as their two-letter code; postcodes without spaces or dashes; the country as its two-letter ISO code, and not at all when it is anything else) and hashed (SHA-256) before they leave the server. A phone number without a country code is matched only when "Country code for phone numbers without one" is set under Enrichment. Enrichment-endpoint answers and Shopify order `user_data` are used when present.
 - **Skips and counters.** A skipped event is reported as `skipped`, not as a success, with its reason in the request's log line. `/system` counts skips apart from successes and failures.
 - **Secrets.** Access tokens are never shown again after saving. Leave a secret field empty to keep the saved value.
 
@@ -50,7 +50,7 @@ Sends events to the Reddit Conversions API v3 with the `reddit_capi` template.
 
 **Events.** `page_view` → `PAGE_VISIT`, `view_item` → `VIEW_CONTENT`, `search` → `SEARCH`, `add_to_cart` → `ADD_TO_CART`, `add_to_wishlist` → `ADD_TO_WISHLIST`, `purchase` → `PURCHASE`, `generate_lead` → `LEAD`, `sign_up` → `SIGN_UP`.
 
-**What is sent.** The `_rdt_uuid` cookie as the visitor uuid, the `rdt_cid` query parameter (or the `_rdt_cid` cookie) as the click id, and the hashed email, phone, external id and IP. Reddit deduplicates on `conversion_id`, which is the GA4 `event_id`. The Reddit pixel has to send the same value as its `conversionId`, or the two will count twice.
+**What is sent.** The `_rdt_uuid` cookie as the visitor uuid, the `rdt_cid` query parameter (or the `_rdt_cid` cookie) as the click id, and the hashed email, phone, external id and IP. The email is hashed in Reddit's own form (no `+tag`, no dots before the `@`) and the phone number as E.164 with its `+`. Reddit deduplicates on `conversion_id`, which is the GA4 `event_id`. The Reddit pixel has to send the same value as its `conversionId`, or the two will count twice.
 
 **Verify.** Save a Test ID, press "Send a test event", and check the event under Test events in Events Manager. Clear the Test ID when you go live.
 

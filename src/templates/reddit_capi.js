@@ -37,6 +37,16 @@ if (blocked) {
 
 // Reddit's browser pixel keeps its visitor id in _rdt_uuid; the click id
 // arrives as ?rdt_cid and the pixel keeps it in _rdt_cid.
+// Reddit matches an e-mail address in its own canonical form: lower case,
+// without a "+tag" and without the dots before the @, whatever the domain
+// ("Jane.Doe+shop@Example.com" is janedoe@example.com). Phone numbers are
+// E.164, with the plus.
+const redditEmail = (v) => hashAs(v, (s) => {
+  const at = s.lastIndexOf('@');
+  const local = at > 0 ? s.substring(0, at).split('+')[0].split('.').join('') : '';
+  return local ? local + s.substring(at) : s;
+});
+
 fetchExtra((x) => {
   const items = eventItems();
   const withValue = WITH_VALUE.indexOf(redditName) !== -1;
@@ -60,8 +70,8 @@ fetchExtra((x) => {
       user_agent: getEventData('user_agent'),
       uuid: getCookieValues('_rdt_uuid')[0],
       external_id: hash(x.external_id || getEventData('user_id')),
-      email: hash(x.email),
-      phone_number: hashPhone(x.phone),
+      email: redditEmail(x.email),
+      phone_number: hashPhoneE164(x.phone),
     }),
   });
   const body = clean({ test_id: data.test_event_code, events: [event] });
