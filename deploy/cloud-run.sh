@@ -11,9 +11,11 @@
 # <service url>/admin, where ad platforms (Meta, TikTok, Pinterest) are set up
 # without a deploy. The bucket holds their settings and the shared state
 # (counts, history, alerts, pinned hits) and is created if missing;
-# ADMIN_TOKEN and CHECK_TOKEN are created in Secret Manager like the other
-# secrets. A Cloud Scheduler job runs the alert checks every 5 minutes with
-# CHECK_TOKEN.
+# ADMIN_TOKEN is created in Secret Manager like the other secrets. A Cloud
+# Scheduler job runs the alert checks every 5 minutes. It holds no token: it
+# signs each request as its own service account (<service>-scheduler), which
+# has no role in the project, and the server accepts Google's identity token
+# for that account and for this service's address, and nothing else from it.
 #
 # Optional, with a bucket: SLACK_WEBHOOK_URL=https://hooks.slack.com/...
 # posts alerts to Slack. It is stored in Secret Manager; later deploys keep
@@ -129,8 +131,14 @@ elif [ -n "$TENANTS_BUCKET" ]; then
   ENV_VARS="WORKERS=${WORKERS}@TENANTS_FILE=/data/tenants.json"
 fi
 if [ -n "$SETTINGS_BUCKET" ]; then
-  SECRET_NAMES="$SECRET_NAMES ADMIN_TOKEN CHECK_TOKEN"
-  SECRET_ARGS="$SECRET_ARGS,ADMIN_TOKEN=${SERVICE}-admin-token:latest,CHECK_TOKEN=${SERVICE}-check-token:latest"
+  SECRET_NAMES="$SECRET_NAMES ADMIN_TOKEN"
+  SECRET_ARGS="$SECRET_ARGS,ADMIN_TOKEN=${SERVICE}-admin-token:latest"
+  # The account the scheduler signs its requests as. It is given no role: it
+  # is only a name Google vouches for.
+  SCHEDULER_SA="${SERVICE}-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
+  gcloud iam service-accounts describe "$SCHEDULER_SA" --project "$PROJECT_ID" >/dev/null 2>&1 \
+    || gcloud iam service-accounts create "${SERVICE}-scheduler" --project "$PROJECT_ID" \
+         --display-name "${SERVICE} alert checks"
   # Shared state on the same bucket. Idle instances are paused on Cloud Run,
   # so the scheduler runs the alert checks.
   ENV_VARS="${ENV_VARS}@STATE_DIR=/data/state@ALERT_INTERVAL_S=0"
@@ -221,22 +229,36 @@ echo "Service URL: $URL"
 echo "Put it in deploy/cloudflare/wrangler.toml as ORIGIN_URL, then deploy the Worker and run:"
 echo "  gcloud secrets versions access latest --secret ${SERVICE}-proxy-secret --project $PROJECT_ID | npx wrangler secret put PROXY_SECRET"
 if [ -n "$SETTINGS_BUCKET" ]; then
-  # Links in Slack messages lead to the console.
+  # Links in Slack messages lead to the console. The alert checks are
+  # accepted from the scheduler's account, with a token made for this
+  # service's address: both are set here, once the address is known.
   gcloud run services update "$SERVICE" --region "$REGION" --project "$PROJECT_ID" \
-    --update-env-vars "ADMIN_URL=$URL/admin" >/dev/null
-  # Runs the alert checks every 5 minutes. The job holds the check token,
-  # which can run the checks and nothing else.
-  CHECK_TOKEN_VALUE="$(gcloud secrets versions access latest --secret "${SERVICE}-check-token" --project "$PROJECT_ID")"
+    --update-env-vars "ADMIN_URL=$URL/admin,CHECK_SERVICE_ACCOUNT=$SCHEDULER_SA,CHECK_AUDIENCE=$URL" >/dev/null
+  # Runs the alert checks every 5 minutes, signed as the scheduler's account.
+  JOB="${SERVICE}-alerts"
   JOB_ARGS=(--location "$REGION" --project "$PROJECT_ID" --schedule "*/5 * * * *"
     --uri "$URL/admin/api/alerts/check" --http-method POST
-    --update-headers "Authorization=Bearer ${CHECK_TOKEN_VALUE}" --attempt-deadline 180s)
-  if gcloud scheduler jobs describe "${SERVICE}-alerts" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    gcloud scheduler jobs update http "${SERVICE}-alerts" "${JOB_ARGS[@]}" >/dev/null
+    --oidc-service-account-email "$SCHEDULER_SA" --oidc-token-audience "$URL"
+    --attempt-deadline 180s)
+  if gcloud scheduler jobs describe "$JOB" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    # A job made by an earlier version of this script carries the check token
+    # in a header, where everyone who can view the job can read it.
+    gcloud scheduler jobs update http "$JOB" "${JOB_ARGS[@]}" --clear-headers >/dev/null
   else
-    gcloud scheduler jobs create http "${SERVICE}-alerts" "${JOB_ARGS[@]/--update-headers/--headers}" >/dev/null
+    gcloud scheduler jobs create http "$JOB" "${JOB_ARGS[@]}" >/dev/null
+  fi
+  if [ -n "$(gcloud scheduler jobs describe "$JOB" --location "$REGION" --project "$PROJECT_ID" \
+       --format 'value(httpTarget.headers.Authorization)' 2>/dev/null)" ]; then
+    echo "warning: the job $JOB still carries a token in its headers; delete the job and run this script again" >&2
+  fi
+  # The server no longer takes the check token, so the secret is of no use.
+  if gcloud secrets describe "${SERVICE}-check-token" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    echo
+    echo "The check token is no longer used. Remove it with:"
+    echo "  gcloud secrets delete ${SERVICE}-check-token --project $PROJECT_ID"
   fi
   echo
-  echo "Alert checks: Cloud Scheduler job ${SERVICE}-alerts, every 5 minutes"
+  echo "Alert checks: Cloud Scheduler job $JOB, every 5 minutes, signed as $SCHEDULER_SA"
   echo
   echo "Admin page: $URL/admin  (open it on this address, not through the Worker)"
   echo "Admin token:"

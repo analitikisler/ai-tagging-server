@@ -559,6 +559,7 @@ async fn the_console_routes_explain_and_audit() {
             None,
         )),
         check_token: None,
+        check_identity: None,
         drafts: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -761,6 +762,7 @@ async fn the_console_route_writes_and_previews_a_rule() {
             None,
         )),
         check_token: None,
+        check_identity: None,
         drafts: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

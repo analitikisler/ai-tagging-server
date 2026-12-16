@@ -88,6 +88,9 @@ pub struct Admin {
     pub alerts: Arc<Alerts>,
     /// Lets a scheduler run the alert checks, and nothing else.
     pub check_token: Option<String>,
+    /// Lets a scheduler that signs its requests as a Google service account
+    /// run the alert checks, and nothing else.
+    pub check_identity: Option<Arc<crate::oidc::Verifier>>,
     /// With a container file: the draft console edits go to.
     pub drafts: Option<Arc<crate::drafts::Drafts>>,
     /// Runs test events.
@@ -467,6 +470,7 @@ async fn overview(State(a): State<Admin>, headers: HeaderMap) -> Response {
             "slack": a.alerts.slack_on(),
             "drafts": a.drafts.is_some(),
             "check_token": a.check_token.is_some(),
+            "check_identity": a.check_identity.is_some(),
         },
     }))
 }
@@ -1243,20 +1247,42 @@ async fn alerts_view(State(a): State<Admin>, headers: HeaderMap) -> Response {
     }
     let mut v = a.alerts.view();
     v["check_token"] = json!(a.check_token.is_some());
+    v["check_identity"] = json!(a.check_identity.is_some());
     ok(v)
 }
 
-/// The admin token or the check token, which only runs the checks.
+/// The admin token, the check token, or Google's word that the request
+/// comes from the scheduler's service account. The last two only run the
+/// checks.
 async fn alerts_check(State(a): State<Admin>, headers: HeaderMap) -> Response {
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .trim();
-    if !a.check_token.as_deref().is_some_and(|t| same(given, t))
-        && let Err(r) = authorize(&a, &headers).await
+    let given = bearer(&headers);
+    if a.check_token.as_deref().is_some_and(|t| same(given, t)) {
+        return ok(run_alert_check(&a).await);
+    }
+    if let Some(identity) = a
+        .check_identity
+        .as_ref()
+        .filter(|_| crate::oidc::looks_like_token(given))
     {
+        match identity.verify(given).await {
+            Ok(()) => return ok(run_alert_check(&a).await),
+            // Not a refusal of the caller: a scheduler that is told so
+            // tries again.
+            Err(crate::oidc::Refusal::Unavailable(why)) => {
+                tracing::warn!("alert check: the identity token was not checked: {why}");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the identity token can't be checked right now",
+                );
+            }
+            // Why goes to the log; the caller is answered like any other
+            // wrong token, after the same wait.
+            Err(crate::oidc::Refusal::Wrong(why)) => {
+                tracing::warn!("alert check: identity token refused: {why}");
+            }
+        }
+    }
+    if let Err(r) = authorize(&a, &headers).await {
         return *r;
     }
     ok(run_alert_check(&a).await)
@@ -2511,6 +2537,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2628,6 +2655,116 @@ mod tests {
     }
 
     #[test]
+    fn the_schedulers_identity_token_runs_the_alert_checks_and_nothing_else() {
+        use crate::oidc::testing::{Issuer, KEY, OTHER_KEY, claims, sign};
+        const CHECK: &str = "check-token-0123456789";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let google = Issuer::start().await;
+            let state = Arc::new(crate::state::State::memory());
+            let history = Arc::new(crate::history::History::new(state.clone()));
+            let file =
+                ContainerFile::fixed(Container::builtin(), Default::default(), Default::default());
+            let admin = |identity: bool, check_token: Option<&str>| Admin {
+                pool: crate::server::Pool::for_tests(),
+                tenants: None,
+                integrations: None,
+                token: TOKEN.into(),
+                traces: Arc::new(Traces::new(10)),
+                target: Target::Single(file.clone()),
+                workers: 1,
+                ai: None,
+                state: state.clone(),
+                history: history.clone(),
+                alerts: Arc::new(crate::alerts::Alerts::new(
+                    state.clone(),
+                    history.clone(),
+                    None,
+                    None,
+                    None,
+                )),
+                check_token: check_token.map(String::from),
+                check_identity: identity.then(|| Arc::new(google.verifier())),
+                drafts: None,
+            };
+            let serve = |admin: Admin| async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move { axum::serve(listener, router(admin)).await });
+                base
+            };
+            let http = reqwest::Client::new();
+            let call = |method: reqwest::Method, url: String, token: String| {
+                let r = http
+                    .request(method, url)
+                    .header("authorization", format!("Bearer {token}"))
+                    .send();
+                async move { r.await.unwrap().status().as_u16() }
+            };
+            let check = |base: &str, token: &str| {
+                let url = format!("{base}/admin/api/alerts/check");
+                call(reqwest::Method::POST, url, token.to_string())
+            };
+
+            let base = serve(admin(true, Some(CHECK))).await;
+            // The scheduler's token, Google's word for it, runs the checks.
+            assert_eq!(check(&base, &google.token()).await, 200);
+            // So do the two tokens that did before.
+            assert_eq!(check(&base, CHECK).await, 200);
+            assert_eq!(check(&base, TOKEN).await, 200);
+
+            // A token for another service, from another account, past its
+            // time, or signed by someone else, does not.
+            let with = |name: &str, value: Value| {
+                let mut c = claims();
+                c[name] = value;
+                sign(KEY, "key-1", &c)
+            };
+            for refused in [
+                with("aud", "https://another-service.run.app".into()),
+                with(
+                    "email",
+                    "other@example-project.iam.gserviceaccount.com".into(),
+                ),
+                with("exp", (crate::oidc::testing::now() - 600).into()),
+                sign(OTHER_KEY, "key-1", &claims()),
+                "eyJhbGciOiJub25lIn0.eyJhdWQiOiJ4In0.".to_string(),
+                String::new(),
+            ] {
+                assert_eq!(check(&base, &refused).await, 401, "{refused}");
+            }
+
+            // It opens no other door of the console.
+            for (method, path) in [
+                (reqwest::Method::GET, "/admin/api/overview"),
+                (reqwest::Method::GET, "/admin/api/traces"),
+                (reqwest::Method::GET, "/admin/api/alerts"),
+                (reqwest::Method::GET, "/admin/api/container"),
+                (reqwest::Method::DELETE, "/admin/api/traces"),
+                (reqwest::Method::POST, "/admin/api/alerts/test"),
+            ] {
+                let url = format!("{base}{path}");
+                let status = call(method.clone(), url, google.token()).await;
+                assert_eq!(status, 401, "{method} {path}");
+            }
+
+            // A server that wasn't told about a service account takes no
+            // identity token, whoever signed it.
+            let plain = serve(admin(false, Some(CHECK))).await;
+            assert_eq!(check(&plain, &google.token()).await, 401);
+            assert_eq!(check(&plain, CHECK).await, 200);
+
+            // Google's keys out of reach: the scheduler is told to come
+            // back, not that it is wrong, and the other tokens still work.
+            google.up.store(false, std::sync::atomic::Ordering::Relaxed);
+            let cold = serve(admin(true, None)).await;
+            assert_eq!(check(&cold, &google.token()).await, 503);
+            assert_eq!(check(&cold, TOKEN).await, 200);
+            assert_eq!(check(&cold, CHECK).await, 401, "no check token here");
+        });
+    }
+
+    #[test]
     fn a_sites_viewer_token_reads_that_site_and_nothing_else() {
         const VIEW_A: &str = "viewer-token-of-site-a-0123456789abcdef";
         const VIEW_B: &str = "viewer-token-of-site-b-0123456789abcdef";
@@ -2681,6 +2818,7 @@ mod tests {
             history: history.clone(),
             alerts: Arc::new(crate::alerts::Alerts::new(state, history, None, None, None)),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2913,6 +3051,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3107,6 +3246,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let tag: Tag = serde_json::from_value(
@@ -3284,6 +3424,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let tags: Vec<Tag> = serde_json::from_value(json!([
@@ -3366,6 +3507,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: Some(Arc::new(crate::drafts::Drafts::new(state, f.clone()))),
         };
         let mut auth = HeaderMap::new();
@@ -3443,6 +3585,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: Some(Arc::new(crate::drafts::Drafts::new(state, f.clone()))),
         };
         let body = |r: Response| async move {
@@ -3560,6 +3703,7 @@ mod tests {
                 None,
             )),
             check_token: None,
+            check_identity: None,
             drafts: None,
         };
         let v = current_view(&admin);
