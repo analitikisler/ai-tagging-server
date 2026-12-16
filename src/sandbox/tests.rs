@@ -3622,12 +3622,14 @@ fn user_data_is_brought_to_each_platforms_form_before_hashing() {
         assert_eq!(meta["ct"][0], sha_hex("saintlouis"));
         assert_eq!(meta["zp"][0], sha_hex("m11ae"));
     }
-    // Letters beyond a to z are letters; a postcode's dash goes.
-    let (meta, _, _) = user(
+    // In a name, letters beyond a to z are letters; in a city Meta drops
+    // them, and Pinterest keeps them. A postcode's dash goes.
+    let (meta, pinterest, _) = user(
         None,
         r#"{"city":"Şanlıurfa","zip":"00-950","first_name":"Ayşe Nur"}"#,
     );
-    assert_eq!(meta["ct"][0], sha_hex("şanlıurfa"));
+    assert_eq!(meta["ct"][0], sha_hex("anlurfa"));
+    assert_eq!(pinterest["ct"][0], sha_hex("şanlıurfa"));
     assert_eq!(meta["zp"][0], sha_hex("00950"));
     assert_eq!(meta["fn"][0], sha_hex("ayşenur"));
 
@@ -3723,6 +3725,39 @@ fn states_countries_and_ids_take_the_form_each_platform_documents() {
     let (meta, _, _, _, _) = run(&format!(r#"{{"country":"{digest}","state":"{digest}"}}"#));
     assert_eq!(meta["country"][0], digest);
     assert_eq!(meta["st"][0], digest);
+
+    // Cities for Meta keep only a to z and digits, as Meta's parameter
+    // library does (the expected forms are the ones its own tests give);
+    // Pinterest and Snapchat keep every letter.
+    for (city, latin, all) in [
+        ("São Paulo", "sopaulo", "sãopaulo"),
+        ("México City", "mxicocity", "méxicocity"),
+        ("München", "mnchen", "münchen"),
+        ("København", "kbenhavn", "københavn"),
+        ("İzmir", "zmir", "izmir"),
+        ("ISTANBUL", "istanbul", "istanbul"),
+        ("Muğla", "mula", "muğla"),
+        ("Berlin Берлин", "berlin", "berlinберлин"),
+        ("Area51 City", "area51city", "area51city"),
+        ("St. Louis", "stlouis", "stlouis"),
+    ] {
+        let (meta, pinterest, snap, _, _) = run(&format!(r#"{{"city":"{city}"}}"#));
+        assert_eq!(meta["ct"][0], sha_hex(latin), "{city}");
+        assert_eq!(pinterest["ct"][0], sha_hex(all), "{city}");
+        assert_eq!(snap["ct"][0], sha_hex(all), "{city}");
+    }
+    // Nothing left, or a digit first: Meta gets no city, and the rest of
+    // the visitor's data still goes.
+    for city in ["Москва", "東京", "القاهرة", "1st City", "42"] {
+        let (meta, pinterest, _, _, _) = run(&format!(r#"{{"city":"{city}","zip":"10115"}}"#));
+        assert!(meta.get("ct").is_none(), "{city}: {meta}");
+        assert_eq!(meta["zp"][0], sha_hex("10115"));
+        assert!(pinterest["ct"][0].is_string(), "{city}");
+    }
+    // A city that is already a digest is passed on, in lower case.
+    let digest = sha_hex("berlin");
+    let (meta, _, _, _, _) = run(&format!(r#"{{"city":"{}"}}"#, digest.to_uppercase()));
+    assert_eq!(meta["ct"][0], digest);
 
     // Names: Meta and Snapchat without punctuation or spaces, letters
     // beyond a to z kept; Pinterest in lower case as written.

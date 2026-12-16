@@ -68,7 +68,7 @@ fetchExtra((x) => {
           ph: listOf(hashPhone(x.phone)),
           fn: listOf(hashName(x.first_name)),
           ln: listOf(hashName(x.last_name)),
-          ct: listOf(hashPlace(x.city)),
+          ct: listOf(hashCityLatin(x.city)),
           st: listOf(hashState(x.state, x.country)),
           zp: listOf(hashZip(x.zip)),
           country: listOf(hashCountry(x.country)),
