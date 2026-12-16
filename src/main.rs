@@ -158,7 +158,14 @@ async fn main() {
     let storage: Storage = Default::default();
     let (target, single) = match &tenants_file {
         Some(path) => {
-            let tenants = Tenants::open(&PathBuf::from(path)).unwrap_or_else(|e| {
+            // Each site's share of the workers: three in four by default,
+            // so one site's flood always leaves the others some.
+            let places = match env("TENANT_WORKERS", usize::MAX) {
+                0 => None,
+                usize::MAX => Some(workers.saturating_sub((workers / 4).max(1)).max(1)),
+                n => Some(n.min(workers)),
+            };
+            let tenants = Tenants::open_with(&PathBuf::from(path), places).unwrap_or_else(|e| {
                 eprintln!("tenants: {e}");
                 std::process::exit(1);
             });

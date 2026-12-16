@@ -78,6 +78,7 @@ With `DEBUG_TOKEN` set, add `__debug` to any hit and send the token in an `x-deb
 | --- | --- | --- |
 | `PORT` | `8080` | Port to listen on. |
 | `WORKERS` | 8 × CPUs | JavaScript worker threads, each with its own runtime. A worker stays busy until its hit's sends to the platforms are answered, so this is how many hits run at once. |
+| `TENANT_WORKERS` | ¾ of `WORKERS` | With `TENANTS_FILE`: how many workers one site's hits may hold at once, so a busy or flooded site leaves the rest for the others (see [Keeping sites apart](#keeping-sites-apart)). `0` sets no share. |
 | `RUN_TIMEOUT_MS` | `5000` | Time budget per request, including outgoing sends. Max 30000. |
 | `JS_MEMORY_MB` | `64` | Memory cap per runtime. |
 | `CONTAINER_FILE` | built-in | Path to a container JSON file (below). Without it, the server runs the GA4 client, the GA4 tag and the Google scripts client. |
@@ -205,7 +206,7 @@ Key events are `purchase`, `generate_lead`, `sign_up` and `add_to_cart` by defau
 
 ## Multi-tenant hosting
 
-One server can serve several sites. Set `TENANTS_FILE` and each request is routed by its `Host` header (the proxy's `x-forwarded-host` when `PROXY_SECRET` is set) to a tenant with its own GA4 ids, script ids, site domains and origin check. A host no enabled tenant owns gets `404`, so the server is not an open relay. Tenants don't share template storage, and counters are kept per tenant.
+One server can serve several sites. Set `TENANTS_FILE` and each request is routed by its `Host` header (the proxy's `x-forwarded-host` when the request carries the proxy secret) to a tenant with its own GA4 ids, script ids, site domains and origin check. A host no enabled tenant owns gets `404`, so the server is not an open relay. Tenants don't share template storage, and counters are kept per tenant.
 
 ```json
 {
@@ -230,9 +231,23 @@ One server can serve several sites. Set `TENANTS_FILE` and each request is route
 
 On Cloud Run the disk is ephemeral, so put the file on a mounted bucket (Cloud Storage volume mount) shared by all instances, e.g. `TENANTS_FILE=/data/tenants.json`. Each save goes through its own temporary file, so two instances saving at once never corrupt the file, but the later save wins: changes made on two instances in the same moment can lose one of them. Saved files are readable by their owner only. `TENANTS_BUCKET=<name> ./deploy/cloud-run.sh` sets this up (see [Deploy](#deploy-cloud-run-behind-cloudflare)).
 
+### Keeping sites apart
+
+Three settings keep one site's trouble, and one site's people, away from the others.
+
+**A proxy secret per site.** With one `PROXY_SECRET` for the whole server, whoever runs any site's edge Worker holds the key to all of them: it can send hits under another site's name and with any visitor address. Give a site its own with `"proxy_secret"` (16 to 256 characters, no spaces) and set the same value as `PROXY_SECRET` on that site's Worker. A request for that site must then carry that secret: with the server's `PROXY_SECRET`, another site's secret or none, it gets `403` before its body is read. A site without its own secret answers to the server's `PROXY_SECRET` as before, or to anyone when there is none. A site's secret says nothing about other sites, and the admin routes and `/system` never take it.
+
+**A share of the workers per site.** Workers are shared, and a worker stays busy until its hit's sends are answered, so a flood of hits for one site (or one site's slow destination) used to fill every worker and the queue, and every site answered `503`. A site's hits now hold at most `TENANT_WORKERS` workers at once (three quarters of `WORKERS` unless set, never fewer than one). Past that they wait in the site's own line, 16 for each worker of its share, and past that the site alone answers `503 busy`. The refusals are counted for the site as `refused_busy`. `TENANT_WORKERS=0` goes back to no shares. This doesn't make a small instance large: several sites flooding at once still fill it, and memory and the outgoing connections are shared.
+
+**A read-only token per site.** `"viewer_token"` (32 to 256 characters, different for each site and from `ADMIN_TOKEN`) signs in to the same console at `/admin`, for a client or an agency who should see their own site only. It reads that site's hits and errors, its container and its own settings and counters: `GET /admin/api/overview`, `/traces`, `/traces/<id>`, `/container` and `/tenants`, each answered for that site whatever the request asks for. Everything else, and every route that changes something, answers `403`. The viewer sees what the debugger shows the admin for those hits (see what traces keep, below), so give the token only to people allowed to see that site's hits.
+
+Neither secret is ever returned by the API or shown in the console, only whether one is set (`proxy_secret_set`, `viewer_token_set`). Saving a site without the field keeps the stored one, and sending it empty removes it. They are stored in the tenants file as written, like the rest of the site's settings: keep the file, and the bucket it lives on, readable by the server only.
+
+What sites still share: the trace buffer (a busy site pushes the others' hits out of the last `TRACE_BUFFER` sooner), the process and its memory, and the outgoing address. Sites that must not share those need their own service.
+
 ### Admin console
 
-With `ADMIN_TOKEN` set, `/admin` serves the console: a debugger for recent hits (each one's request, events, which tags fired or why not, their outcomes, outgoing requests and logs), the container in use, counters (requests, events, status classes, tag failures, tags skipped), and, with `TENANTS_FILE`, tenants to add, edit, disable and delete. It works without `TENANTS_FILE` and `INTEGRATIONS_FILE` too, for one container. The page needs the token to load any data; it keeps the token in the tab's session storage only. Its content security policy allows the console's own script by a digest of its text and nothing else, so a value shown on the page can't run as script. The same API is available for scripts, with `Authorization: Bearer <token>`:
+With `ADMIN_TOKEN` set, `/admin` serves the console: a debugger for recent hits (each one's request, events, which tags fired or why not, their outcomes, outgoing requests and logs), the container in use, counters (requests, events, status classes, tag failures, tags skipped), and, with `TENANTS_FILE`, tenants to add, edit, disable and delete. It works without `TENANTS_FILE` and `INTEGRATIONS_FILE` too, for one container. The page needs the token to load any data; it keeps the token in the tab's session storage only. Its content security policy allows the console's own script by a digest of its text and nothing else, so a value shown on the page can't run as script. The same API is available for scripts, with `Authorization: Bearer <token>` (a site's [viewer token](#keeping-sites-apart) reads the few routes that are its own):
 
 | Method and path | Does |
 | --- | --- |
@@ -266,9 +281,9 @@ With `ADMIN_TOKEN` set, `/admin` serves the console: a debugger for recent hits 
 | `PUT /admin/api/integrations/<id>` | Saves one platform (`{ "enabled", "fields": { ... } }`). A secret sent empty keeps the stored one. |
 | `POST /admin/api/integrations/<id>/test` | Sends one made-up event through the platform's tag (`{ "event", "test_event_code", "test_mode" }`, all optional; the test settings apply to this event only). |
 | `PUT /admin/api/enrichment` | Saves the enrichment settings (`{ "enabled", "url", "key", "header_name", "header_value", "event_user_data", "require_signature", "signing_key", "phone_country_code" }`). A header value or signing key sent empty keeps the stored one. |
-| `GET /admin/api/tenants` | Tenants and their counters. |
+| `GET /admin/api/tenants` | Tenants and their counters. A site's `proxy_secret` and `viewer_token` are never returned, only `proxy_secret_set` and `viewer_token_set`. |
 | `POST /admin/api/tenants` | Creates a tenant (JSON body as above). |
-| `PUT /admin/api/tenants/<id>` | Replaces a tenant's settings. |
+| `PUT /admin/api/tenants/<id>` | Replaces a tenant's settings. A `proxy_secret` or `viewer_token` left out keeps the stored one; sent empty, it is removed. |
 | `DELETE /admin/api/tenants/<id>` | Removes a tenant. |
 
 With `CONTAINER_FILE`, tags can be added, changed, turned off, reordered and deleted from the console. A save rewrites the file's `tags` list (a temporary file renamed over it) and leaves every other key as written; the new container is checked like a startup first, and a change that doesn't load is refused with nothing written. Every instance re-reads the file within a few seconds of a change, so saves and hand edits apply without a restart, and a file that no longer loads is ignored with a warning. Each save sends the `revision` it was edited from and gets `409` if the file changed since. Settings shown as `[redacted]` keep their stored value when saved unchanged. The built-in container and tenants' containers can't be edited. In integrated mode the platform tags come after the file's own and are set up under Integrations.
@@ -551,6 +566,7 @@ Several defaults changed to the safer side. A setup that relied on the old ones 
 - **The `_ga` cookie and Consent Mode.** The GA4 client used to extend `_ga` unless the hit said analytics storage was denied. It now extends it only when the hit says granted. A site that doesn't use Consent Mode sends no signal, so its cookies are no longer kept until `COOKIES_WITHOUT_CONSENT=1` (`cookiesWithoutConsent`, or the Features page) says so.
 - **Pinned hits.** They are now kept for 90 days (`PINNED_DAYS`, `0` for as long as before) and without the visitor's IP address; ones pinned earlier lose their address the next time the list is read.
 - **Hashes sent to ad platforms.** Cities, states, postcodes, phone numbers with leading zeros and, for Meta, names are now normalised before hashing, so some of these hashes differ from the ones sent before. Nothing needs changing; matching should improve.
+- **Several sites on one server.** A site's hits now hold at most three quarters of the workers at once (`TENANT_WORKERS`; `0` for no share), so one site can no longer fill the server for the others. A server whose one large site needs every worker should set it. Sites can also have their own proxy secret and a read-only console token; nothing changes for a site until it is given one (see [Keeping sites apart](#keeping-sites-apart)).
 - **Cloud Run request logs.** `deploy/cloud-run.sh` now leaves this service's request log lines out of Cloud Logging, since they hold each hit's whole address. `REQUEST_LOGS=keep` leaves them.
 - **Consent told to Google Ads.** The `google_ads` tag reports `ad_user_data` and `ad_personalization` as the hit gave them and leaves out a signal the hit didn't carry (it used to say granted). Conversions sent with "Send when the hit has no consent signals", Shopify orders among them, now reach Google without a consent statement, which Google may not use for visitors in the EEA.
 

@@ -85,27 +85,60 @@ pub const CLIENT_IP_HEADER: &str = "x-sst-client-ip";
 /// templates never see it. `client_ip_header` is the `CLIENT_IP_HEADER`
 /// setting, for a request the proxy sent without its own IP header.
 pub fn from_proxy(
-    mut headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
     secret: Option<&str>,
     client_ip_header: Option<&str>,
     socket_ip: &str,
 ) -> Option<(Vec<(String, String)>, String)> {
-    let Some(secret) = secret else {
-        let ip = remote_address(&headers, client_ip_header, socket_ip);
-        return Some((headers, ip));
-    };
+    from_proxy_for(
+        headers,
+        |_| secret.map(String::from),
+        client_ip_header,
+        socket_ip,
+    )
+}
+
+/// The same, where the secret depends on the host a request is for:
+/// `secret_for` gives the secret that speaks for a host, or None when none
+/// guards it. With several sites, each can have its own, so the holder of
+/// one site's secret can't name another site as the host.
+///
+/// A request that carries a secret is for the host its proxy names
+/// (`x-forwarded-host`), and has to carry that host's secret. One that
+/// carries none is for its own `Host`, and is refused when that host has a
+/// secret. A secret sent for a host nothing guards is nobody's word: the
+/// request is taken as it came, proxy headers unread.
+pub fn from_proxy_for(
+    mut headers: Vec<(String, String)>,
+    secret_for: impl Fn(&str) -> Option<String>,
+    client_ip_header: Option<&str>,
+    socket_ip: &str,
+) -> Option<(Vec<(String, String)>, String)> {
     let value = |name: &str| {
         headers
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.trim().to_string())
     };
-    if !value(PROXY_SECRET_HEADER).is_some_and(|given| same(&given, secret)) {
-        return None;
-    }
+    let own_host = value("host").unwrap_or_default();
     let forwarded_host = value("x-forwarded-host")
         .and_then(|v| v.split(',').next().map(|s| s.trim().to_string()))
         .filter(|v| !v.is_empty());
+    let trusted = match value(PROXY_SECRET_HEADER) {
+        Some(given) => match secret_for(forwarded_host.as_deref().unwrap_or(&own_host)) {
+            Some(secret) if same(&given, &secret) => true,
+            Some(_) => return None,
+            None => false,
+        },
+        None => false,
+    };
+    if !trusted {
+        if secret_for(&own_host).is_some() {
+            return None;
+        }
+        let ip = remote_address(&headers, client_ip_header, socket_ip);
+        return Some((headers, ip));
+    }
     let client_ip = value(CLIENT_IP_HEADER).filter(|v| !v.is_empty());
 
     headers.retain(|(k, _)| k != PROXY_SECRET_HEADER && k != CLIENT_IP_HEADER);
@@ -242,5 +275,86 @@ mod tests {
         let (out, ip) = from_proxy(headers, None, None, "9.9.9.9").unwrap();
         assert_eq!(ip, "9.9.9.9");
         assert!(out.contains(&("host".into(), "tagging-abc.a.run.app".into())));
+    }
+
+    /// Two sites with a secret each, one that relies on the server's, and
+    /// the server's own.
+    fn secrets(host: &str) -> Option<String> {
+        match host.split(':').next().unwrap_or("") {
+            "a.example" => Some("secret-of-site-a-0001".into()),
+            "b.example" => Some("secret-of-site-b-0002".into()),
+            _ => Some("the-servers-own-secret".into()),
+        }
+    }
+
+    fn sent(host: &str, forwarded: Option<&str>, secret: Option<&str>) -> Vec<(String, String)> {
+        let mut v = h(&[("host", host), ("x-sst-client-ip", "198.51.100.4")]);
+        if let Some(f) = forwarded {
+            v.push(("x-forwarded-host".into(), f.into()));
+        }
+        if let Some(s) = secret {
+            v.push(("x-proxy-secret".into(), s.into()));
+        }
+        v
+    }
+
+    #[test]
+    fn a_sites_secret_speaks_for_that_site_only() {
+        let take = |host: &str, forwarded: Option<&str>, secret: Option<&str>| {
+            from_proxy_for(sent(host, forwarded, secret), secrets, None, "9.9.9.9")
+        };
+        let run = "tagging-abc.a.run.app";
+        // Each site's proxy, with its own secret, for its own host.
+        let (headers, ip) = take(run, Some("a.example"), Some("secret-of-site-a-0001")).unwrap();
+        assert!(headers.contains(&("host".into(), "a.example".into())));
+        assert_eq!(ip, "198.51.100.4");
+        assert!(!headers.iter().any(|(k, _)| k == "x-proxy-secret"));
+        assert!(take(run, Some("b.example"), Some("secret-of-site-b-0002")).is_some());
+
+        // Site A's secret names site B as the host, or a site on the
+        // server's secret: refused, since the host decides which secret
+        // counts.
+        assert!(take(run, Some("b.example"), Some("secret-of-site-a-0001")).is_none());
+        assert!(take(run, Some("c.example"), Some("secret-of-site-a-0001")).is_none());
+        // The server's own secret doesn't speak for a site that has one.
+        assert!(take(run, Some("a.example"), Some("the-servers-own-secret")).is_none());
+        assert!(take(run, Some("c.example"), Some("the-servers-own-secret")).is_some());
+
+        // No secret, with the site's host sent directly: refused too.
+        assert!(take("a.example", None, None).is_none());
+        // Without a forwarded host the request's own host is the one named.
+        assert!(take("a.example", None, Some("secret-of-site-a-0001")).is_some());
+        assert!(take("b.example", None, Some("secret-of-site-a-0001")).is_none());
+    }
+
+    #[test]
+    fn a_secret_for_a_host_nothing_guards_is_nobodys_word() {
+        // Only site A has a secret; the server has none.
+        let only_a =
+            |host: &str| (host == "a.example").then(|| "secret-of-site-a-0001".to_string());
+        let take = |host: &str, forwarded: Option<&str>, secret: Option<&str>| {
+            from_proxy_for(sent(host, forwarded, secret), only_a, None, "9.9.9.9")
+        };
+        // Site B is open, as the whole server was: its own host, no secret.
+        let (headers, ip) = take("b.example", None, None).unwrap();
+        assert!(headers.contains(&("host".into(), "b.example".into())));
+        assert_eq!(ip, "9.9.9.9");
+        // A made-up secret doesn't make its proxy headers count: the host
+        // stays the request's own, and so does the address.
+        let (headers, ip) = take("b.example", Some("b.example"), Some("anything")).unwrap();
+        assert!(headers.contains(&("host".into(), "b.example".into())));
+        assert_eq!(ip, "9.9.9.9");
+        // And it can't be used to arrive as site A: A's own host needs A's secret.
+        assert!(take("a.example", Some("b.example"), Some("anything")).is_none());
+        assert!(take("b.example", Some("a.example"), Some("anything")).is_none());
+        assert!(take("a.example", None, None).is_none());
+        assert!(
+            take(
+                "b.example",
+                Some("a.example"),
+                Some("secret-of-site-a-0001")
+            )
+            .is_some()
+        );
     }
 }

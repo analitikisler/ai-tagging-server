@@ -165,6 +165,7 @@ impl Drafts {
             container,
             storage: self.storage.clone(),
             stats: self.stats.clone(),
+            share: None,
         }
     }
 

@@ -946,6 +946,7 @@ impl Integrations {
             container: Arc::new(config.container(&base.container)),
             storage: base.storage,
             stats: base.stats,
+            share: None,
         };
         state.base_generation = base.generation;
         state.config = config;
@@ -999,6 +1000,7 @@ impl Integrations {
             container: Arc::new(container),
             storage: Default::default(),
             stats: Default::default(),
+            share: None,
         })
     }
 

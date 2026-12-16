@@ -1618,6 +1618,12 @@ const STRINGS = {
     'sites.f.origin.log': 'Log only: forward every hit, log the ones enforce would refuse',
     'sites.f.origin.enforce': 'Enforce: refuse hits from other origins with 403',
     'sites.f.origin.off': 'Off: skip the check',
+    'sites.f.secret': 'Its own proxy secret (optional)',
+    'sites.f.secret.help': 'For a site whose edge Worker someone else runs. Only this secret then speaks for the site’s hosts, and it speaks for no other site. 16 characters or more. Empty: the server’s PROXY_SECRET applies.',
+    'sites.f.viewer': 'Viewer token (optional)',
+    'sites.f.viewer.help': 'Whoever holds it can sign in here and see this site’s hits and tags, and nothing else: no other site, no settings to change. 32 characters or more.',
+    'sites.f.secret.remove': 'Remove the saved one',
+    'viewer.note': 'You are signed in with a viewer token for {site}: its hits and tags, read-only.',
     'sites.f.enabled': 'Serve this site',
     'sites.f.enabled.help': 'While off, its hosts get 404.',
     'strip.name': 'Strip plain user data',
@@ -2523,6 +2529,12 @@ const STRINGS = {
     'sites.f.origin.log': 'Yalnızca kaydet: tüm hit’ler iletilir, enforce’un reddedeceği hit’ler log’a yazılır',
     'sites.f.origin.enforce': 'Uygula: başka origin’lerden gelen hit’ler 403 ile reddedilir',
     'sites.f.origin.off': 'Kapalı: kontrol yapılmaz',
+    'sites.f.secret': 'Kendi proxy secret’ı (isteğe bağlı)',
+    'sites.f.secret.help': 'Edge Worker’ını başkasının çalıştırdığı bir site için. Sitenin host’ları adına yalnızca bu secret konuşur ve başka hiçbir site adına konuşamaz. En az 16 karakter. Boşsa sunucunun PROXY_SECRET değeri geçerlidir.',
+    'sites.f.viewer': 'Görüntüleme token’ı (isteğe bağlı)',
+    'sites.f.viewer.help': 'Bu token’a sahip olan kişi buradan giriş yapıp bu sitenin hit’lerini ve tag’lerini görebilir, başka hiçbir şeyi göremez: başka site yok, değiştirilebilecek ayar yok. En az 32 karakter.',
+    'sites.f.secret.remove': 'Kayıtlı olanı kaldır',
+    'viewer.note': '{site} için bir görüntüleme token’ıyla giriş yaptınız: sitenin hit’leri ve tag’leri, salt okunur.',
     'sites.f.enabled': 'Bu siteye hizmet ver',
     'sites.f.enabled.help': 'Kapalıyken host’ları 404 alır.',
     'strip.name': 'Düz kullanıcı verisini çıkar',
@@ -3539,7 +3551,10 @@ function helpDialog() {
 
 // ===== Router =====
 const VIEW_KEYS = ['overview', 'live', 'errors', 'alerts', 'container', 'transformations', 'history', 'audit', 'features', 'checkup', 'setup', 'sites', 'integrations'];
+const VIEWER_VIEWS = ['live', 'errors', 'container'];
+function isViewer() { return S.role === 'viewer'; }
 function viewAvailable(v) {
+  if (isViewer()) return VIEWER_VIEWS.indexOf(v) >= 0;
   if (v === 'sites') return S.mode === 'multi';
   if (v === 'integrations') return S.mode === 'integrated';
   if (v === 'audit') return aiOn();
@@ -3547,6 +3562,7 @@ function viewAvailable(v) {
   return VIEW_KEYS.indexOf(v) >= 0;
 }
 function defaultView() {
+  if (isViewer()) return 'live';
   if (/\/integrations\/?$/.test(location.pathname) && S.mode === 'integrated') return 'integrations';
   return 'overview';
 }
@@ -3557,7 +3573,7 @@ function parseRoute() {
   const q = new URLSearchParams(qi >= 0 ? raw.slice(qi + 1) : '');
   const parts = path.split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch (e) { return x; } });
   let view = parts[0] || defaultView();
-  if (!viewAvailable(view)) view = 'overview';
+  if (!viewAvailable(view)) view = isViewer() ? 'live' : 'overview';
   return { view: view, parts: parts, q: q };
 }
 function hashFor(parts, q) {
@@ -3868,6 +3884,9 @@ function themeButton(after) {
 // ===== App start, shell =====
 function applyOverview(o) {
   S.overview = o; S.overviewAt = Date.now();
+  // A site's viewer token reads that site's hits and tags, and nothing else.
+  S.role = o.role === 'viewer' ? 'viewer' : 'admin';
+  S.site = S.role === 'viewer' ? o.site : null;
   S.mode = (o.server && o.server.mode) || 'single';
   S.cap = (o.server && o.server.trace_capacity) || 0;
   if (o.tenants) S.tenantStats = o.tenants;
@@ -3940,6 +3959,7 @@ function renderShell() {
   const srv = (S.overview && S.overview.server) || {};
   rail.appendChild(h('div', { class: 'rail__foot' },
     h('div', { class: 'rail__tools' }, thBtn, langBtn, dBtn, kBtn, outBtn),
+    isViewer() ? h('span', { id: 'viewer-note', text: t('viewer.note', { site: S.site }) }) : null,
     h('span', { text: t('app.instance', { version: srv.version || '', mode: t('overview.mode.' + S.mode) }) }),
     h('span', { text: t('app.tagline') })));
   const scrim = h('div', { class: 'rail-scrim', hidden: true });
@@ -3990,7 +4010,8 @@ function renderSitePicker() {
   const box = $('#site-picker');
   if (!box) return;
   clear(box);
-  if (S.mode !== 'multi') return;
+  // A viewer has one site, so nothing to pick.
+  if (S.mode !== 'multi' || isViewer()) return;
   const sel = h('select', { class: 'select', 'data-inline': true, 'aria-label': t('nav.site') });
   sel.appendChild(h('option', { value: '' }, t('nav.allSites')));
   const ids = (S.tenants || []).map((x) => x.id);
@@ -4538,7 +4559,7 @@ VIEWS.live = {
     const listPane = h('section', { class: 'pane', 'aria-labelledby': 'hits-h' },
       h('div', { class: 'pane__head' },
         h('h2', { class: 'pane__title', id: 'hits-h', text: t('live.list') }),
-        h('div', { class: 'toolbar ml-auto' }, clearBtn),
+        h('div', { class: 'toolbar ml-auto' }, isViewer() ? null : clearBtn),
         h('div', { class: 'input-group' }, icon('i-search'), search),
         chips),
       h('div', { id: 'list-banner' }),
@@ -4782,7 +4803,7 @@ function renderDetail() {
     h('div', { class: 'detail-head__text' }, h('span', { class: 'meta', text: metaText }),
       h('span', { class: 'status-row' }, httpStatus(d.status || (r && r.response && r.response.status) || 0, true), r && r.claimed_by ? h('span', { class: 'tag', 'data-variant': 'accent', text: r.claimed_by }) : (d.error ? null : status('warn', t('outcome.unclaimed'))),
         d.tenant ? h('span', { class: 'tag', 'data-variant': 'plain', text: d.tenant }) : null)),
-    h('div', { class: 'cluster' }, events.length > 1 ? [prev, next] : null, r ? pinButton(d) : null, copyButton(t('live.copyLink'), link, { 'aria-keyshortcuts': 'c' }))));
+    h('div', { class: 'cluster' }, events.length > 1 ? [prev, next] : null, r && !isViewer() ? pinButton(d) : null, copyButton(t('live.copyLink'), link, { 'aria-keyshortcuts': 'c' }))));
   if (events.length > 1) pad_.appendChild(seg);
   pad_.appendChild(hitTally(d, n));
   // Tabs
@@ -7054,6 +7075,14 @@ VIEWS.sites = {
     const strip = h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(tt ? !!tt.strip_user_data : true), 'aria-labelledby': 'sf-strip-n', 'aria-describedby': 'sf-strip-d' });
     strip.addEventListener('click', () => strip.setAttribute('aria-checked', String(strip.getAttribute('aria-checked') !== 'true')));
     const req = ' ' + t('sites.f.required');
+    // A secret is never shown: typed, it replaces the saved one; left empty, the saved one stays.
+    const secretField = (id, set) => {
+      const input = h('input', { class: 'input', 'data-mono': true, type: 'password', autocomplete: 'off', placeholder: set ? t('int.secretKept') : null });
+      const remove = h('input', { type: 'checkbox', id: id + '-rm' });
+      return { input, remove, row: set ? h('label', { class: 'check' }, remove, ' ', t('sites.f.secret.remove')) : null };
+    };
+    const fSecret = secretField('sf-secret', !!(tt && tt.proxy_secret_set));
+    const fViewer = secretField('sf-viewer', !!(tt && tt.viewer_token_set));
     const save = h('button', { class: 'button', 'data-variant': 'primary', type: 'submit' }, t('sites.save'));
     const cancel = h('a', { class: 'button', 'data-variant': 'secondary', href: '#sites' }, t('sites.cancel'));
     const formMsg = h('p', { class: 'message', 'aria-live': 'polite' });
@@ -7065,6 +7094,8 @@ VIEWS.sites = {
           fld('sf-hosts', t('sites.f.hosts') + req, t('sites.f.hosts.help'), fHosts), fld('sf-mids', t('sites.f.mids') + req, t('sites.f.mids.help'), fMids),
           fld('sf-sids', t('sites.f.sids'), t('sites.f.sids.help'), fSids), fld('sf-dom', t('sites.f.domains'), t('sites.f.domains.help'), fDom),
           fld('sf-origin', t('sites.f.origin'), t('sites.f.origin.help'), fOrigin),
+          h('div', { class: 'stack gap-1' }, fld('sf-secret', t('sites.f.secret'), t('sites.f.secret.help'), fSecret.input), fSecret.row),
+          h('div', { class: 'stack gap-1' }, fld('sf-viewer', t('sites.f.viewer'), t('sites.f.viewer.help'), fViewer.input), fViewer.row),
           h('div', { class: 'switch-row' }, h('span', { class: 'switch-row__name', id: 'sf-en-n', text: t('sites.f.enabled') }), h('span', { class: 'switch-row__line', id: 'sf-en-d', text: t('sites.f.enabled.help') }), sw),
           h('div', { class: 'switch-row' }, h('span', { class: 'switch-row__name', id: 'sf-strip-n', text: t('strip.name') }), h('span', { class: 'switch-row__line', id: 'sf-strip-d', text: t('strip.help') }), strip)),
         formMsg, h('div', { class: 'form-actions' }, save, cancel)));
@@ -7079,6 +7110,11 @@ VIEWS.sites = {
       for (const el of form.querySelectorAll('.form-grid .message')) clear(el);
       clear(formMsg);
       const body = { id: fId.value.trim().toLowerCase(), name: fName.value.trim(), hosts: lines(fHosts.value), measurement_ids: lines(fMids.value), script_ids: lines(fSids.value), site_domains: lines(fDom.value), origin_check: fOrigin.value, enabled: sw.getAttribute('aria-checked') === 'true', strip_user_data: strip.getAttribute('aria-checked') === 'true', features: (tt && tt.features) || undefined };
+      // Left out, a secret stays as saved; sent empty, it is removed.
+      for (const [key, f] of [['proxy_secret', fSecret], ['viewer_token', fViewer]]) {
+        if (f.input.value.trim()) body[key] = f.input.value.trim();
+        else if (f.remove.checked) body[key] = '';
+      }
       let bad = null;
       if (!tt && !/^[a-z0-9-]+$/.test(body.id)) { fieldErr(fId, 'sites.err.idFormat'); bad = bad || fId; }
       if (!tt && S.tenants.some((x) => x.id === body.id)) { fieldErr(fId, 'sites.err.idTaken', { id: body.id }); bad = bad || fId; }

@@ -109,6 +109,7 @@ impl ContainerFile {
                     container: Arc::new(container),
                     storage: storage.clone(),
                     stats: stats.clone(),
+                    share: None,
                 },
             }),
             storage,
@@ -187,6 +188,7 @@ impl ContainerFile {
             container: Arc::new(container),
             storage: self.storage.clone(),
             stats: self.stats.clone(),
+            share: None,
         };
     }
 
