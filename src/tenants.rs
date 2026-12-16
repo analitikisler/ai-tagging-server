@@ -1,12 +1,21 @@
 //! Multi-tenant hosting: each tenant owns one or more hostnames and its own
 //! GA4 ids, site domains, script ids and origin check. Tenants live in a JSON
 //! file the admin API edits and every instance re-reads when it changes.
+//!
+//! Sites share one server, so three things keep one from reaching another:
+//! a site can have its own proxy secret, so the holder of one site's edge
+//! proxy can't speak for another site; each site has a share of the
+//! workers, so a flood on one leaves room for the others; and a site can
+//! have a viewer token that reads its own hits and settings and nothing
+//! else.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +51,58 @@ pub struct Tenant {
     /// The GA4 client's optional features.
     #[serde(default)]
     pub features: crate::features::Features,
+    /// The secret this site's own edge proxy sends in `x-proxy-secret`, 16
+    /// characters or more. With one, only it speaks for this site's hosts:
+    /// not the server's `PROXY_SECRET`, and not another site's. Without,
+    /// the server's own applies. Saving a site without this field keeps the
+    /// stored one; an empty one removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_secret: Option<String>,
+    /// A token that reads this site's hits and settings in the console and
+    /// its API, and nothing else: 32 characters or more. Kept and removed
+    /// like `proxy_secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_token: Option<String>,
+}
+
+/// Fewest characters of a site's proxy secret and of its viewer token: the
+/// same as the server's own `PROXY_SECRET` and `ADMIN_TOKEN`.
+const MIN_PROXY_SECRET: usize = 16;
+const MIN_VIEWER_TOKEN: usize = 32;
+
+/// A secret as it is kept: trimmed, none when empty, and refused when it is
+/// short or holds a blank or a control character.
+fn secret(v: &mut Option<String>, min: usize, what: &str) -> Result<(), String> {
+    *v = v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    match v {
+        Some(s)
+            if s.chars().count() < min
+                || s.len() > 256
+                || s.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Err(format!(
+                "{what} must be {min} to 256 characters without spaces"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A site as the console and the API show it: its secrets are never
+/// returned, only whether each is set.
+pub fn view(t: &Tenant) -> Value {
+    let mut v = serde_json::to_value(t).unwrap_or_default();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("proxy_secret");
+        m.remove("viewer_token");
+        m.insert("proxy_secret_set".into(), json!(t.proxy_secret.is_some()));
+        m.insert("viewer_token_set".into(), json!(t.viewer_token.is_some()));
+    }
+    v
 }
 
 fn yes() -> bool {
@@ -105,6 +166,8 @@ impl Tenant {
             return Err("origin_check must be enforce, log or off".into());
         }
         self.features.validate()?;
+        secret(&mut self.proxy_secret, MIN_PROXY_SECRET, "proxy_secret")?;
+        secret(&mut self.viewer_token, MIN_VIEWER_TOKEN, "viewer_token")?;
         Ok(())
     }
 
@@ -155,6 +218,60 @@ pub struct Resolved {
     pub container: Arc<Container>,
     pub storage: Storage,
     pub stats: Arc<TenantStats>,
+    /// This site's share of the workers, when several sites share them.
+    pub share: Option<Arc<Share>>,
+}
+
+/// Hits of one site that wait for a place, for each place it has: past
+/// that the site is answered busy, and nobody else is.
+const WAITING_PER_PLACE: usize = 16;
+
+/// One site's share of the workers. Its hits take a place while they run
+/// (queued for a worker included); when all its places are taken the next
+/// ones wait here, in its own line, where they hold no worker and stand in
+/// nobody else's way. A flood on one site so fills its own places and its
+/// own line, and the other sites' hits still find a worker.
+pub struct Share {
+    places: Arc<Semaphore>,
+    waiting: AtomicUsize,
+    room: usize,
+}
+
+impl Share {
+    pub fn new(places: usize) -> Self {
+        let places = places.max(1);
+        Share {
+            places: Arc::new(Semaphore::new(places)),
+            waiting: AtomicUsize::new(0),
+            room: places * WAITING_PER_PLACE,
+        }
+    }
+
+    /// A place for one hit, held until the permit is dropped. Waits for one
+    /// when all are taken, and gives None when the line is full too: the
+    /// site is busy. A caller that goes away while waiting leaves the line.
+    pub async fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        if let Ok(place) = self.places.clone().try_acquire_owned() {
+            return Some(place);
+        }
+        struct InLine<'a>(&'a AtomicUsize);
+        impl Drop for InLine<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        if self.waiting.fetch_add(1, Relaxed) >= self.room {
+            self.waiting.fetch_sub(1, Relaxed);
+            return None;
+        }
+        let _in_line = InLine(&self.waiting);
+        self.places.clone().acquire_owned().await.ok()
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Relaxed)
+    }
 }
 
 #[derive(Default)]
@@ -170,6 +287,8 @@ pub struct TenantStats {
     pub sends_failed: AtomicU64,
     pub tag_skips: AtomicU64,
     pub unclaimed: AtomicU64,
+    /// Hits answered busy because the site's own places and line were full.
+    pub refused_busy: AtomicU64,
 }
 
 impl TenantStats {
@@ -216,6 +335,7 @@ impl TenantStats {
             "sends_ok": self.sends_ok.load(Relaxed),
             "sends_failed": self.sends_failed.load(Relaxed),
             "tag_skips": self.tag_skips.load(Relaxed),
+            "refused_busy": self.refused_busy.load(Relaxed),
         })
     }
 }
@@ -238,18 +358,31 @@ pub struct Tenants {
     /// Storage and counters outlive edits of a tenant, and go when it is deleted.
     storage: Mutex<HashMap<String, Storage>>,
     stats: Mutex<HashMap<String, Arc<TenantStats>>>,
+    /// Each site's share of the workers, kept like its storage.
+    shares: Mutex<HashMap<String, Arc<Share>>>,
+    /// Hits one site may have running at once; None sets no share.
+    places: Option<usize>,
     generation: AtomicU64,
     /// Serialises admin writes.
     write: Mutex<()>,
 }
 
 impl Tenants {
+    /// Sites that share the workers without a share each.
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Arc<Self>, String> {
+        Self::open_with(path, None)
+    }
+
+    /// `places` is how many hits one site may have running at once.
+    pub fn open_with(path: &Path, places: Option<usize>) -> Result<Arc<Self>, String> {
         let t = Arc::new(Tenants {
             path: path.to_path_buf(),
             state: RwLock::new(State::default()),
             storage: Mutex::default(),
             stats: Mutex::default(),
+            shares: Mutex::default(),
+            places,
             generation: AtomicU64::new(1),
             write: Mutex::default(),
         });
@@ -326,6 +459,14 @@ impl Tenants {
                 .entry(t.id.clone())
                 .or_default()
                 .clone();
+            let share = self.places.map(|places| {
+                self.shares
+                    .lock()
+                    .expect("shares")
+                    .entry(t.id.clone())
+                    .or_insert_with(|| Arc::new(Share::new(places)))
+                    .clone()
+            });
             let resolved = match state.by_id.get(&t.id) {
                 Some(old) if old.tenant == t => old.resolved.clone(),
                 _ => Resolved {
@@ -334,6 +475,7 @@ impl Tenants {
                     container: Arc::new(t.container()),
                     storage,
                     stats,
+                    share,
                 },
             };
             if t.enabled {
@@ -359,7 +501,36 @@ impl Tenants {
             .lock()
             .expect("stats")
             .retain(|id, _| next.by_id.contains_key(id));
+        self.shares
+            .lock()
+            .expect("shares")
+            .retain(|id, _| next.by_id.contains_key(id));
         *state = next;
+    }
+
+    /// The secret that speaks for `host`, when the site it belongs to has
+    /// one of its own.
+    pub fn proxy_secret_for(&self, host: &str) -> Option<String> {
+        let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let state = self.state.read().expect("tenants");
+        let id = state.by_host.get(host.trim_end_matches('.'))?;
+        state.by_id.get(id)?.tenant.proxy_secret.clone()
+    }
+
+    /// The site whose viewer token this is, if it is one and the site is on.
+    /// Every site's token is compared, each without stopping at the first
+    /// difference, so the time taken says nothing about any of them.
+    pub fn viewer(&self, token: &str) -> Option<String> {
+        let state = self.state.read().expect("tenants");
+        let mut found = None;
+        for live in state.by_id.values().filter(|l| l.tenant.enabled) {
+            if let Some(t) = &live.tenant.viewer_token
+                && crate::request::same(token, t)
+            {
+                found = Some(live.tenant.id.clone());
+            }
+        }
+        found
     }
 
     /// The tenant serving a request's `Host` header, if it is enabled.
@@ -394,12 +565,25 @@ impl Tenants {
 
     /// Adds a tenant, or replaces the one with the same id (`create` makes
     /// replacing an error).
+    ///
+    /// A secret the caller leaves out is kept as stored, so a site saved
+    /// from what the API showed (which never holds them) keeps its own; an
+    /// empty one removes it.
     pub fn put(&self, mut tenant: Tenant, create: bool) -> Result<Tenant, String> {
-        tenant.validate()?;
         let _guard = self.write.lock().expect("write");
         // Pick up edits made to the file by hand before changing it.
         self.reload_if_changed();
         let mut all = self.list();
+        let id = tenant.id.trim().to_ascii_lowercase();
+        if let Some(old) = all.iter().find(|t| t.id == id) {
+            if tenant.proxy_secret.is_none() {
+                tenant.proxy_secret = old.proxy_secret.clone();
+            }
+            if tenant.viewer_token.is_none() {
+                tenant.viewer_token = old.viewer_token.clone();
+            }
+        }
+        tenant.validate()?;
         let exists = all.iter().any(|t| t.id == tenant.id);
         if create && exists {
             return Err(format!("tenant {} already exists", tenant.id));
@@ -443,10 +627,21 @@ impl Tenants {
 fn check_all(tenants: &mut [Tenant]) -> Result<(), String> {
     let mut ids = HashSet::new();
     let mut hosts: HashMap<String, String> = HashMap::new();
+    let mut tokens: HashMap<String, String> = HashMap::new();
     for t in tenants.iter_mut() {
         t.validate().map_err(|e| format!("tenant {}: {e}", t.id))?;
         if !ids.insert(t.id.clone()) {
             return Err(format!("tenant {} appears twice", t.id));
+        }
+        // A token names one site: two sites with the same one would give
+        // either's holder the other's hits.
+        if let Some(token) = &t.viewer_token
+            && let Some(other) = tokens.insert(token.clone(), t.id.clone())
+        {
+            return Err(format!(
+                "tenants {other} and {} have the same viewer_token",
+                t.id
+            ));
         }
         for h in &t.hosts {
             if let Some(other) = hosts.insert(h.clone(), t.id.clone()) {
@@ -473,6 +668,8 @@ mod tests {
             origin_check: "log".into(),
             strip_user_data: false,
             features: Default::default(),
+            proxy_secret: None,
+            viewer_token: None,
         }
     }
 
@@ -480,6 +677,147 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tenants-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("tenants.json")
+    }
+
+    #[test]
+    fn a_sites_secrets_are_checked_kept_and_never_shown() {
+        let path = temp("secrets");
+        let _ = std::fs::remove_file(&path);
+        let t = Tenants::open(&path).unwrap();
+        const SECRET: &str = "proxy-secret-of-shop-0001";
+        const TOKEN: &str = "viewer-token-of-shop-0123456789abcdef";
+
+        // Too short, or with a blank in it: refused.
+        for (secret, token) in [
+            (Some("short"), None),
+            (None, Some("short-token")),
+            (Some("has a blank in it, long enough"), None),
+        ] {
+            let mut bad = tenant("shop", "shop.example");
+            bad.proxy_secret = secret.map(String::from);
+            bad.viewer_token = token.map(String::from);
+            assert!(t.put(bad, true).is_err(), "{secret:?} {token:?}");
+        }
+
+        let mut shop = tenant("shop", "shop.example");
+        shop.proxy_secret = Some(format!(" {SECRET} "));
+        shop.viewer_token = Some(TOKEN.into());
+        let saved = t.put(shop, true).unwrap();
+        assert_eq!(saved.proxy_secret.as_deref(), Some(SECRET));
+        assert_eq!(
+            t.proxy_secret_for("Shop.Example:443").as_deref(),
+            Some(SECRET)
+        );
+        assert_eq!(t.proxy_secret_for("other.example"), None);
+        assert_eq!(t.viewer(TOKEN).as_deref(), Some("shop"));
+        assert_eq!(t.viewer("viewer-token-of-nobody-0123456789abcdef"), None);
+
+        // What the console is shown never holds either, only that they are set.
+        let shown = view(&saved);
+        assert!(!shown.to_string().contains(SECRET) && !shown.to_string().contains(TOKEN));
+        assert_eq!(shown["proxy_secret_set"], true);
+        assert_eq!(shown["viewer_token_set"], true);
+        assert_eq!(shown["hosts"][0], "shop.example");
+
+        // Saved again from what was shown (no secrets in it), both stay.
+        let mut edit = tenant("shop", "shop.example");
+        edit.name = "Shop".into();
+        t.put(edit, false).unwrap();
+        assert_eq!(t.proxy_secret_for("shop.example").as_deref(), Some(SECRET));
+        assert_eq!(t.viewer(TOKEN).as_deref(), Some("shop"));
+        // They are in the file every instance reads, and survive a reload.
+        let again = Tenants::open(&path).unwrap();
+        assert_eq!(again.viewer(TOKEN).as_deref(), Some("shop"));
+
+        // Sent empty, one is removed; the other stays.
+        let mut edit = tenant("shop", "shop.example");
+        edit.viewer_token = Some(String::new());
+        let saved = t.put(edit, false).unwrap();
+        assert_eq!(saved.viewer_token, None);
+        assert_eq!(t.viewer(TOKEN), None);
+        assert_eq!(t.proxy_secret_for("shop.example").as_deref(), Some(SECRET));
+
+        // A token names one site: a second site can't have the same one.
+        let mut edit = tenant("shop", "shop.example");
+        edit.viewer_token = Some(TOKEN.into());
+        t.put(edit, false).unwrap();
+        let mut other = tenant("other", "other.example");
+        other.viewer_token = Some(TOKEN.into());
+        assert!(
+            t.put(other, true)
+                .unwrap_err()
+                .contains("same viewer_token")
+        );
+        // A site that is turned off has no viewer.
+        let mut off = tenant("shop", "shop.example");
+        off.enabled = false;
+        t.put(off, false).unwrap();
+        assert_eq!(t.viewer(TOKEN), None);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_site_has_its_own_places_and_its_own_line() {
+        let path = temp("share");
+        let _ = std::fs::remove_file(&path);
+        let t = Tenants::open_with(&path, Some(2)).unwrap();
+        t.put(tenant("a", "a.example"), true).unwrap();
+        t.put(tenant("b", "b.example"), true).unwrap();
+        let a = t.resolve("a.example").unwrap().share.unwrap();
+        let b = t.resolve("b.example").unwrap().share.unwrap();
+
+        // Site A takes both its places. Site B's are untouched.
+        let first = a.admit().await.unwrap();
+        let _second = a.admit().await.unwrap();
+        let _other = b.admit().await.unwrap();
+
+        // A's next hits wait in A's line: 16 for each place, no more.
+        let mut waiting = Vec::new();
+        for _ in 0..32 {
+            let a = a.clone();
+            waiting.push(tokio::spawn(async move { a.admit().await.is_some() }));
+        }
+        while a.waiting() < 32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(a.admit().await.is_none(), "the line is full: busy");
+        assert!(b.admit().await.is_some(), "another site is not");
+
+        // One that gives up leaves the line; a place given back goes to
+        // the next in it.
+        waiting.pop().unwrap().abort();
+        while a.waiting() > 31 {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        while a.waiting() > 30 {
+            tokio::task::yield_now().await;
+        }
+        for w in waiting {
+            w.abort();
+        }
+
+        // The share is the site's, not the settings': an edit keeps it, and
+        // a site deleted and made again starts with a new one.
+        let mut edit = tenant("a", "a.example");
+        edit.name = "A".into();
+        t.put(edit, false).unwrap();
+        assert!(Arc::ptr_eq(
+            &a,
+            &t.resolve("a.example").unwrap().share.unwrap()
+        ));
+        t.delete("a").unwrap();
+        t.put(tenant("a", "a.example"), true).unwrap();
+        assert!(!Arc::ptr_eq(
+            &a,
+            &t.resolve("a.example").unwrap().share.unwrap()
+        ));
+
+        // Without a number of places, sites share the workers as before.
+        let none = Tenants::open(&temp("share-none")).unwrap();
+        none.put(tenant("a", "a.example"), true).unwrap();
+        assert!(none.resolve("a.example").unwrap().share.is_none());
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::eventlog::without_queries;
 use crate::google::GoogleAuth;
 use crate::integrations::Integrations;
 use crate::metrics::METRICS;
-use crate::request::{IncomingRequest, from_proxy, same};
+use crate::request::{IncomingRequest, from_proxy, from_proxy_for, same};
 use crate::sandbox::{Engine, Outgoing, RunResult, SendResult, Transport};
 use crate::tenants::{Resolved, Tenants};
 use crate::traces::{self, Outcome};
@@ -47,7 +47,15 @@ fn body_limit(path: &str) -> usize {
 /// The only address requests carrying the server's Google token may go to.
 const BIGQUERY_API: &str = "https://bigquery.googleapis.com/";
 
-type Job = (IncomingRequest, Resolved, oneshot::Sender<RunResult>);
+/// A hit for a worker, with the place it holds in its site's share of the
+/// workers: the place travels with the job and is given back when the job
+/// is done, whether or not anyone still waits for the answer.
+type Job = (
+    IncomingRequest,
+    Resolved,
+    oneshot::Sender<RunResult>,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
 
 /// Runtimes a worker keeps compiled at once; the least recently used is
 /// dropped past this.
@@ -91,7 +99,7 @@ impl Pool {
                     let mut engines: Vec<((String, u64), Engine)> = Vec::new();
                     loop {
                         let job = rx.lock().expect("job queue poisoned").recv();
-                        let Ok((req, tenant, reply)) = job else { break };
+                        let Ok((req, tenant, reply, _place)) = job else { break };
                         let key = (tenant.id.clone(), tenant.generation);
                         let at = match engines.iter().position(|(k, _)| *k == key) {
                             // Used last, so dropped last.
@@ -136,10 +144,16 @@ impl Pool {
         Pool { tx }
     }
 
-    /// None when the queue is full or the workers are gone.
-    pub async fn run(&self, req: IncomingRequest, tenant: Resolved) -> Option<RunResult> {
+    /// None when the queue is full or the workers are gone. `place` is the
+    /// hit's place in its site's share, held until a worker has run it.
+    pub async fn run(
+        &self,
+        req: IncomingRequest,
+        tenant: Resolved,
+        place: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Option<RunResult> {
         let (reply, rx) = oneshot::channel();
-        match self.tx.try_send((req, tenant, reply)) {
+        match self.tx.try_send((req, tenant, reply, place)) {
             Ok(()) => rx.await.ok(),
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => None,
         }
@@ -521,10 +535,18 @@ async fn handle(
         .collect();
 
     // Before the body is read: a request that isn't the proxy's costs the
-    // server none of it.
-    let Some((headers, remote)) = from_proxy(
+    // server none of it. With several sites, a site that has its own proxy
+    // secret answers to that one only; the others to the server's.
+    let secret_for = |host: &str| {
+        let own = match &app.target {
+            Target::Multi(tenants) => tenants.proxy_secret_for(host),
+            _ => None,
+        };
+        own.or_else(|| app.proxy_secret.clone())
+    };
+    let Some((headers, remote)) = from_proxy_for(
         headers,
-        app.proxy_secret.as_deref(),
+        secret_for,
         app.client_ip_header.as_deref(),
         &peer.ip().to_string(),
     ) else {
@@ -614,10 +636,32 @@ async fn handle(
         matches!(app.target, Target::Multi(_)).then(|| tenant.id.clone())
     };
 
+    // With several sites, a hit first takes one of its site's places. When
+    // they are all taken it waits in the site's own line; when that is full
+    // too, this site is busy, and the others are not.
+    let place = match &tenant.share {
+        None => None,
+        Some(share) => match share.admit().await {
+            Some(place) => Some(place),
+            None => {
+                METRICS.rejected_busy.fetch_add(1, Relaxed);
+                tenant.stats.refused_busy.fetch_add(1, Relaxed);
+                tracing::warn!("{method} {path} -> 503 busy (site {})", tenant.id);
+                if let (Some(t), Some(req)) = (&traces, captured) {
+                    let outcome = Outcome::Refused {
+                        status: 503,
+                        error: "busy: this site's share of the workers and its line were full",
+                    };
+                    t.record(tenant_id.as_deref(), req, received.elapsed(), outcome);
+                }
+                return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+            }
+        },
+    };
     let started = Instant::now();
     let result = {
         let _in_flight = InFlight::start();
-        app.pool.run(incoming, tenant.clone()).await
+        app.pool.run(incoming, tenant.clone(), place).await
     };
     let Some(mut result) = result else {
         METRICS.rejected_busy.fetch_add(1, Relaxed);
@@ -1139,6 +1183,277 @@ mod tests {
         let urls = sent.0.lock().unwrap().clone();
         assert_eq!(urls.len(), 1);
         assert!(urls[0].contains("_uip=198.51.100.4"), "{}", urls[0]);
+    }
+
+    /// Sends for visitor `cid=slow` wait here until the test lets them go.
+    struct Held {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+        started: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Held {
+        fn new() -> Arc<Self> {
+            Arc::new(Held {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+                started: Default::default(),
+            })
+        }
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+        fn started(&self, what: &str) -> usize {
+            let s = self.started.lock().unwrap();
+            s.iter().filter(|u| u.contains(what)).count()
+        }
+    }
+
+    impl crate::sandbox::Transport for Held {
+        fn send_all(
+            &self,
+            requests: Vec<crate::sandbox::Outgoing>,
+        ) -> Vec<Result<crate::sandbox::SendResult, String>> {
+            requests
+                .into_iter()
+                .map(|r| {
+                    let slow = r.url.contains("cid=slow");
+                    self.started.lock().unwrap().push(r.url);
+                    if slow {
+                        let open = self.open.lock().unwrap();
+                        let _open = self
+                            .opened
+                            .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
+                            .unwrap();
+                    }
+                    Ok(crate::sandbox::SendResult {
+                        status: 204,
+                        headers: vec![],
+                        body: String::new(),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    const SECRET_A: &str = "proxy-secret-of-site-a-0001";
+
+    /// A server for two sites, `a.example` (with its own proxy secret) and
+    /// `b.example`, on two workers of which a site may hold one.
+    async fn serving_sites(
+        proxy_secret: Option<&str>,
+        transport: Arc<dyn crate::sandbox::Transport>,
+    ) -> (String, Arc<Tenants>) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "sites-{}-{}.json",
+            std::process::id(),
+            N.fetch_add(1, Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let tenants = Tenants::open_with(&path, Some(1)).unwrap();
+        for (id, secret) in [("a", Some(SECRET_A)), ("b", None)] {
+            let t = serde_json::from_value(serde_json::json!({
+                "id": id, "hosts": [format!("{id}.example")],
+                "measurement_ids": [format!("G-{}", id.to_uppercase().repeat(6))],
+                "proxy_secret": secret,
+            }))
+            .unwrap();
+            tenants.put(t, true).unwrap();
+        }
+        std::fs::remove_file(&path).ok();
+        let pool = Pool::new(2, 64, move |t: &Resolved| {
+            crate::sandbox::Engine::new(
+                t.container.clone(),
+                t.storage.clone(),
+                transport.clone(),
+                Duration::from_secs(30),
+                32 << 20,
+            )
+            .unwrap()
+        });
+        let app = App {
+            pool: Arc::new(pool),
+            target: Target::Multi(tenants.clone()),
+            admin: None,
+            debug_token: None,
+            proxy_secret: proxy_secret.map(String::from),
+            client_ip_header: None,
+            counts: None,
+            identify: false,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(app).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        (base, tenants)
+    }
+
+    /// A page view on `site`, as its own page would send it. `via` is the
+    /// proxy secret the request carries; without one the request comes
+    /// straight to the server under the site's name.
+    fn site_hit(
+        http: &reqwest::Client,
+        base: &str,
+        site: &str,
+        cid: &str,
+        via: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let tid = format!("G-{}", site.to_uppercase().repeat(6));
+        let r = http
+            .get(format!(
+                "{base}/g/collect?v=2&tid={tid}&cid={cid}&en=page_view"
+            ))
+            .header("user-agent", "Mozilla/5.0 Chrome/141.0")
+            .header("origin", format!("https://{site}.example"));
+        match via {
+            Some(secret) => r
+                .header("x-proxy-secret", secret)
+                .header("x-forwarded-host", format!("{site}.example")),
+            None => r.header("host", format!("{site}.example")),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sites_proxy_secret_opens_that_site_and_no_other() {
+        const SERVER: &str = "proxy-secret-of-the-server-01";
+        let http = reqwest::Client::new();
+        let status =
+            |r: reqwest::RequestBuilder| async { r.send().await.unwrap().status().as_u16() };
+
+        let held = Held::new();
+        let (base, _) = serving_sites(Some(SERVER), held.clone()).await;
+        // Each site through its own proxy.
+        assert_eq!(
+            status(site_hit(&http, &base, "a", "1.1", Some(SECRET_A))).await,
+            204
+        );
+        assert_eq!(
+            status(site_hit(&http, &base, "b", "1.2", Some(SERVER))).await,
+            204
+        );
+        // Site A's secret does not speak for site B, nor the server's for a
+        // site that has its own.
+        assert_eq!(
+            status(site_hit(&http, &base, "b", "1.3", Some(SECRET_A))).await,
+            403
+        );
+        assert_eq!(
+            status(site_hit(&http, &base, "a", "1.4", Some(SERVER))).await,
+            403
+        );
+        assert_eq!(
+            status(site_hit(
+                &http,
+                &base,
+                "a",
+                "1.5",
+                Some("neither-of-the-two")
+            ))
+            .await,
+            403
+        );
+        // Nor does it help to name one site to the secret check and another
+        // to the server.
+        let two_names =
+            site_hit(&http, &base, "b", "1.6", Some(SECRET_A)).header("host", "a.example");
+        assert_eq!(status(two_names).await, 403);
+        // Past the proxies, neither site answers.
+        assert_eq!(status(site_hit(&http, &base, "a", "1.7", None)).await, 403);
+        assert_eq!(status(site_hit(&http, &base, "b", "1.8", None)).await, 403);
+        assert_eq!(held.started("G-AAAAAA"), 1);
+        assert_eq!(held.started("G-BBBBBB"), 1);
+
+        // A server with no secret of its own: the site that has one is still
+        // closed to everything but its proxy; the other is as open as before.
+        let held = Held::new();
+        let (base, _) = serving_sites(None, held.clone()).await;
+        assert_eq!(status(site_hit(&http, &base, "a", "2.1", None)).await, 403);
+        assert_eq!(
+            status(site_hit(&http, &base, "a", "2.2", Some(SECRET_A))).await,
+            204
+        );
+        assert_eq!(status(site_hit(&http, &base, "b", "2.3", None)).await, 204);
+        // Site A's secret is nobody's word about site B: the request is the
+        // direct one it would be without it, to a host this server doesn't have.
+        assert_eq!(
+            status(site_hit(&http, &base, "b", "2.4", Some(SECRET_A))).await,
+            404
+        );
+        assert_eq!(held.started("G-AAAAAA"), 1);
+        assert_eq!(held.started("G-BBBBBB"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_site_fills_its_own_share_and_leaves_the_others_theirs() {
+        let held = Held::new();
+        let (base, tenants) = serving_sites(None, held.clone()).await;
+        let http = reqwest::Client::new();
+        let a = tenants.resolve("a.example").unwrap();
+        let share = a.share.clone().expect("a site has a share of the workers");
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "never happened: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let slow = || {
+            let r = site_hit(&http, &base, "a", "slow", Some(SECRET_A));
+            tokio::spawn(async move { r.send().await.unwrap().status().as_u16() })
+        };
+
+        // Two hits for site A whose sends hang: the first holds the site's one
+        // place, and a worker with it; the second waits in the site's own
+        // line, not in a worker.
+        let first = slow();
+        until("a send started", || held.started("cid=slow") == 1).await;
+        let second = slow();
+        until("a hit waiting", || share.waiting() == 1).await;
+        assert_eq!(
+            held.started("cid=slow"),
+            1,
+            "the second hit took a worker too"
+        );
+
+        // Site B is served meanwhile, more than once, by the other worker.
+        for n in 0..3 {
+            let hit = site_hit(&http, &base, "b", &format!("3.{n}"), None).send();
+            let answered = tokio::time::timeout(Duration::from_secs(10), hit).await;
+            let status = answered
+                .expect("site B waited behind site A")
+                .unwrap()
+                .status();
+            assert_eq!(status, 204);
+        }
+
+        // Site A's line takes sixteen; the hit after that is told the site is
+        // busy at once, and the count is the site's own.
+        let waiting: Vec<_> = (0..15).map(|_| slow()).collect();
+        until("a full line", || share.waiting() == 16).await;
+        let over = site_hit(&http, &base, "a", "slow", Some(SECRET_A)).send();
+        let over = tokio::time::timeout(Duration::from_secs(10), over).await;
+        assert_eq!(over.expect("no answer").unwrap().status(), 503);
+        assert_eq!(a.stats.refused_busy.load(Relaxed), 1);
+        let b = tenants.resolve("b.example").unwrap();
+        assert_eq!(b.stats.refused_busy.load(Relaxed), 0);
+        assert_eq!(held.started("cid=slow"), 1);
+        let hit = site_hit(&http, &base, "b", "3.9", None).send().await;
+        assert_eq!(hit.unwrap().status(), 204);
+
+        // Let go, every waiting hit is run in its turn.
+        held.release();
+        for hit in [first, second].into_iter().chain(waiting) {
+            assert_eq!(hit.await.unwrap(), 204);
+        }
+        assert_eq!(held.started("cid=slow"), 17);
+        until("an empty line", || share.waiting() == 0).await;
     }
 
     #[test]

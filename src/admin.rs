@@ -195,19 +195,106 @@ pub fn router(admin: Admin) -> Router {
 /// Turns away an API request without the token before any handler runs, so
 /// nothing of its body (up to 2 MB) is read or held while it waits for its
 /// answer. The alert check's own token is left to its handler.
+///
+/// With several sites, a site's viewer token gets through for the few
+/// routes that only read, and only for its own site: the gate names the
+/// site in the request itself, whatever the request asked for, and marks
+/// it so the handlers know who is reading.
 async fn gate(
     State(a): State<Admin>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let path = req.uri().path();
-    if path.starts_with("/admin/api/")
-        && path != "/admin/api/alerts/check"
-        && let Err(r) = authorize(&a, req.headers()).await
-    {
-        return guarded(*r);
+    // Only this gate says a request is a viewer's.
+    req.headers_mut().remove(VIEWER);
+    let path = req.uri().path().to_string();
+    if path.starts_with("/admin/api/") && path != "/admin/api/alerts/check" {
+        match viewer_site(&a, req.headers()) {
+            Some(site) => {
+                if !viewer_may(req.method(), &path) {
+                    return guarded(error(
+                        StatusCode::FORBIDDEN,
+                        "this token only reads its own site's hits and settings",
+                    ));
+                }
+                let (Ok(uri), Ok(mark)) = (
+                    for_site(req.uri(), &site),
+                    header::HeaderValue::from_str(&site),
+                ) else {
+                    return guarded(error(StatusCode::BAD_REQUEST, "bad address"));
+                };
+                *req.uri_mut() = uri;
+                req.headers_mut().insert(VIEWER, mark);
+            }
+            None => {
+                if let Err(r) = authorize(&a, req.headers()).await {
+                    return guarded(*r);
+                }
+            }
+        }
     }
     guarded(next.run(req).await)
+}
+
+/// Marks a request the gate let through for a site's viewer token, with the
+/// site's id. The gate removes whatever a client sent under this name.
+const VIEWER: &str = "x-sst-viewer";
+
+/// The bearer token a request carries, or "".
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim()
+}
+
+/// The site a request's token is the viewer token of. The admin token is
+/// never one, whatever a site was given.
+fn viewer_site(a: &Admin, headers: &HeaderMap) -> Option<String> {
+    let given = bearer(headers);
+    if given.is_empty() || same(given, &a.token) {
+        return None;
+    }
+    a.tenants.as_ref()?.viewer(given)
+}
+
+/// What a viewer token may ask for: the hits, the container and the sites
+/// list (its own site of each), and the overview the console starts from.
+fn viewer_may(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET
+        && (matches!(
+            path,
+            "/admin/api/overview"
+                | "/admin/api/traces"
+                | "/admin/api/container"
+                | "/admin/api/tenants"
+        ) || path
+            .strip_prefix("/admin/api/traces/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// The address with `tenant=<site>` as its only tenant, so a handler that
+/// reads the site from the query reads this one.
+fn for_site(uri: &axum::http::Uri, site: &str) -> Result<axum::http::Uri, axum::http::Error> {
+    // Names are compared as the handlers will read them, so `%74enant` is
+    // `tenant` here too.
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+        if k != "tenant" {
+            query.append_pair(&k, &v);
+        }
+    }
+    query.append_pair("tenant", site);
+    axum::http::Uri::builder()
+        .path_and_query(format!("{}?{}", uri.path(), query.finish()))
+        .build()
+}
+
+/// The site a request reads as a viewer, when the gate marked it so.
+fn viewer_of(headers: &HeaderMap) -> Option<&str> {
+    headers.get(VIEWER).and_then(|v| v.to_str().ok())
 }
 
 /// Every answer of the console and its API: read as the type it says it is,
@@ -305,12 +392,11 @@ fn page(html: &'static str) -> Response {
 /// never waits behind them, so nobody can lock the admin out on purpose.
 async fn authorize(admin: &Admin, headers: &HeaderMap) -> Result<(), Box<Response>> {
     static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .trim();
+    // A viewer the gate already let through, for a route it may read.
+    if viewer_of(headers).is_some() {
+        return Ok(());
+    }
+    let given = bearer(headers);
     if same(given, &admin.token) {
         return Ok(());
     }
@@ -344,8 +430,27 @@ async fn overview(State(a): State<Admin>, headers: HeaderMap) -> Response {
         Target::Multi(_) => "multi",
         Target::Integrated(_) => "integrated",
     };
+    // A site's viewer gets what the console needs to start, and its own
+    // site's counters: nothing about the server as a whole or the others.
+    if let Some(site) = viewer_of(&headers) {
+        let stats = a.tenants.as_ref().map(|t| t.stats()).unwrap_or_default();
+        return ok(json!({
+            "role": "viewer",
+            "site": site,
+            "server": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "mode": mode,
+                "trace_capacity": a.traces.capacity(),
+            },
+            "metrics": null,
+            "tenants": { site: stats[site].clone() },
+            "ai": null,
+            "services": {},
+        }));
+    }
     let tenants = a.tenants.as_ref().map(|t| t.stats());
     ok(json!({
+        "role": "admin",
         "server": {
             "version": env!("CARGO_PKG_VERSION"),
             "mode": mode,
@@ -563,7 +668,9 @@ async fn trace(State(a): State<Admin>, headers: HeaderMap, Path(id): Path<u64>) 
     if let Err(r) = authorize(&a, &headers).await {
         return *r;
     }
-    match a.traces.get(id) {
+    // A viewer reads its own site's hits: another's is not there for it.
+    let own = |t: &Record| viewer_of(&headers).is_none_or(|site| t.tenant.as_deref() == Some(site));
+    match a.traces.get(id).filter(|t| own(t)) {
         Some(t) => ok(traces::with_id(id, &*t)),
         None => error(StatusCode::NOT_FOUND, "no such trace, or no longer kept"),
     }
@@ -2062,7 +2169,22 @@ async fn list(State(a): State<Admin>, headers: HeaderMap) -> Response {
     }
     let tenants = a.tenants.as_ref().expect("tenant routes need tenants");
     tenants.reload_if_changed();
-    ok(json!({ "tenants": tenants.list(), "stats": tenants.stats() }))
+    let mut sites: Vec<Value> = tenants.list().iter().map(crate::tenants::view).collect();
+    let mut stats = tenants.stats();
+    // A viewer sees its own site's settings and counters only.
+    if let Some(site) = viewer_of(&headers) {
+        sites.retain(|t| t["id"] == site);
+        stats = json!({ site: stats[site].clone() });
+    }
+    ok(json!({ "tenants": sites, "stats": stats }))
+}
+
+/// A site's viewer token must not be the admin token: the admin token
+/// would then be read as that site's, and its holder locked out.
+fn is_the_admin_token(a: &Admin, t: &Tenant) -> bool {
+    t.viewer_token
+        .as_deref()
+        .is_some_and(|v| same(v.trim(), &a.token))
 }
 
 async fn create(State(a): State<Admin>, headers: HeaderMap, Json(t): Json<Tenant>) -> Response {
@@ -2070,10 +2192,16 @@ async fn create(State(a): State<Admin>, headers: HeaderMap, Json(t): Json<Tenant
         return *r;
     }
     let tenants = a.tenants.as_ref().expect("tenant routes need tenants");
+    if is_the_admin_token(&a, &t) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "viewer_token must not be the admin token",
+        );
+    }
     match tenants.put(t, true) {
         Ok(t) => {
             tracing::info!("admin: created tenant {}", t.id);
-            ok(json!({ "tenant": t }))
+            ok(json!({ "tenant": crate::tenants::view(&t) }))
         }
         Err(e) => error(StatusCode::BAD_REQUEST, &e),
     }
@@ -2097,10 +2225,16 @@ async fn update(
     {
         return error(StatusCode::NOT_FOUND, "no such tenant");
     }
+    if is_the_admin_token(&a, &t) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "viewer_token must not be the admin token",
+        );
+    }
     match tenants.put(t, false) {
         Ok(t) => {
             tracing::info!("admin: updated tenant {}", t.id);
-            ok(json!({ "tenant": t }))
+            ok(json!({ "tenant": crate::tenants::view(&t) }))
         }
         Err(e) => error(StatusCode::BAD_REQUEST, &e),
     }
@@ -2262,7 +2396,7 @@ async fn send_test(
         remote_address: ip,
     };
     let started = Instant::now();
-    let Some(result) = a.pool.run(req, target).await else {
+    let Some(result) = a.pool.run(req, target, None).await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the server is busy, try again",
@@ -2491,6 +2625,234 @@ mod tests {
                 .unwrap();
             assert_eq!(missing.status(), 404);
         });
+    }
+
+    #[test]
+    fn a_sites_viewer_token_reads_that_site_and_nothing_else() {
+        const VIEW_A: &str = "viewer-token-of-site-a-0123456789abcdef";
+        const VIEW_B: &str = "viewer-token-of-site-b-0123456789abcdef";
+        const SECRET_A: &str = "proxy-secret-of-site-a-0001";
+        let path = std::env::temp_dir().join(format!("admin-viewer-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let tenants = Tenants::open(&path).unwrap();
+        let site = |id: &str, viewer: &str, secret: Option<&str>| {
+            let t: Tenant = serde_json::from_value(json!({
+                "id": id, "hosts": [format!("{id}.example")],
+                "measurement_ids": [format!("G-{}", id.to_uppercase().repeat(6))],
+                "viewer_token": viewer, "proxy_secret": secret,
+            }))
+            .unwrap();
+            tenants.put(t, true).unwrap();
+        };
+        site("a", VIEW_A, Some(SECRET_A));
+        site("b", VIEW_B, None);
+
+        // One hit for each site, and one for no site at all.
+        let traces = Arc::new(Traces::new(10));
+        for (tenant, event) in [(Some("a"), "a_event"), (Some("b"), "b_event"), (None, "x")] {
+            let result = RunResult {
+                events: vec![json!({ "event_name": event })],
+                ..Default::default()
+            };
+            let req = IncomingRequest {
+                method: "GET".into(),
+                path: "/g/collect".into(),
+                ..Default::default()
+            };
+            traces.record(
+                tenant,
+                capture(&req),
+                Duration::from_millis(1),
+                Outcome::Ran(&result),
+            );
+        }
+        let state = Arc::new(crate::state::State::memory());
+        let history = Arc::new(crate::history::History::new(state.clone()));
+        let admin = Admin {
+            pool: crate::server::Pool::for_tests(),
+            tenants: Some(tenants.clone()),
+            integrations: None,
+            token: TOKEN.into(),
+            traces,
+            target: Target::Multi(tenants.clone()),
+            workers: 2,
+            ai: None,
+            state: state.clone(),
+            history: history.clone(),
+            alerts: Arc::new(crate::alerts::Alerts::new(state, history, None, None, None)),
+            check_token: None,
+            drafts: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router(admin)).await });
+            let http = reqwest::Client::new();
+            let call =
+                |method: reqwest::Method, path: &str, token: &str, extra: Option<(&str, &str)>| {
+                    let mut r = http
+                        .request(method, format!("{base}{path}"))
+                        .header("authorization", format!("Bearer {token}"));
+                    if let Some((k, v)) = extra {
+                        r = r.header(k, v);
+                    }
+                    async move {
+                        let res = r.send().await.unwrap();
+                        let status = res.status().as_u16();
+                        let text = res.text().await.unwrap();
+                        (
+                            status,
+                            serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+                            text,
+                        )
+                    }
+                };
+            let get = |path: &str, token: &str| call(reqwest::Method::GET, path, token, None);
+            let events = |v: &Value| -> Vec<String> {
+                v["traces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["events"][0].as_str().unwrap().to_string())
+                    .collect()
+            };
+
+            // The admin sees every site's hits; ids 1, 2 and 3 as recorded.
+            let (_, all, _) = get("/admin/api/traces", TOKEN).await;
+            assert_eq!(events(&all), ["x", "b_event", "a_event"]);
+
+            // Site A's viewer: its own hits, whatever site the request names.
+            for path in [
+                "/admin/api/traces",
+                "/admin/api/traces?tenant=b",
+                "/admin/api/traces?tenant=&limit=50",
+                "/admin/api/traces?%74enant=b",
+                "/admin/api/traces?tenant=b&tenant=b&te%6eant=b",
+            ] {
+                let (status, v, _) = get(path, VIEW_A).await;
+                assert_eq!(status, 200, "{path}");
+                assert_eq!(events(&v), ["a_event"], "{path}");
+            }
+            assert_eq!(get("/admin/api/traces/1", VIEW_A).await.0, 200);
+            // Another site's hit, and one that belongs to no site, are not
+            // there for it.
+            assert_eq!(get("/admin/api/traces/2", VIEW_A).await.0, 404);
+            assert_eq!(get("/admin/api/traces/3", VIEW_A).await.0, 404);
+            assert_eq!(get("/admin/api/traces/2", VIEW_B).await.0, 200);
+
+            // Its own container, and its own site's settings without secrets.
+            let (_, c, _) = get("/admin/api/container?tenant=b", VIEW_A).await;
+            assert_eq!(
+                c["clients"][0]["data"]["allowedMeasurementIds"][0],
+                "G-AAAAAA"
+            );
+            let (_, sites, text) = get("/admin/api/tenants", VIEW_A).await;
+            assert_eq!(sites["tenants"].as_array().unwrap().len(), 1);
+            assert_eq!(sites["tenants"][0]["id"], "a");
+            assert_eq!(sites["stats"].as_object().unwrap().len(), 1);
+            assert!(!text.contains(VIEW_A) && !text.contains(SECRET_A), "{text}");
+
+            // What the console starts from says who is reading, and holds
+            // nothing of the server as a whole.
+            let (_, o, _) = get("/admin/api/overview", VIEW_A).await;
+            assert_eq!(
+                (o["role"].as_str(), o["site"].as_str()),
+                (Some("viewer"), Some("a"))
+            );
+            assert!(o["metrics"].is_null() && o["ai"].is_null());
+            assert_eq!(o["tenants"].as_object().unwrap().len(), 1);
+            assert_eq!(get("/admin/api/overview", TOKEN).await.1["role"], "admin");
+
+            // Nothing else: no other route, and no way to change anything.
+            for (method, path) in [
+                (reqwest::Method::DELETE, "/admin/api/traces"),
+                (reqwest::Method::GET, "/admin/api/alerts"),
+                (reqwest::Method::GET, "/admin/api/history"),
+                (reqwest::Method::GET, "/admin/api/pinned"),
+                (reqwest::Method::GET, "/admin/api/checkup"),
+                (reqwest::Method::POST, "/admin/api/pinned"),
+                (reqwest::Method::POST, "/admin/api/tenants"),
+                (reqwest::Method::PUT, "/admin/api/tenants/a"),
+                (reqwest::Method::DELETE, "/admin/api/tenants/b"),
+                (reqwest::Method::PUT, "/admin/api/alerts/config"),
+                (reqwest::Method::POST, "/admin/api/container/test"),
+                (reqwest::Method::GET, "/admin/api/traces/1/x"),
+            ] {
+                let (status, v, _) = call(method.clone(), path, VIEW_A, None).await;
+                assert_eq!(status, 403, "{method} {path}: {v}");
+            }
+            // The alert check takes its own token or the admin's, not a viewer's.
+            let (status, _, _) = call(
+                reqwest::Method::POST,
+                "/admin/api/alerts/check",
+                VIEW_A,
+                None,
+            )
+            .await;
+            assert_eq!(status, 401);
+
+            // The mark the gate puts on a viewer's request can't be sent in:
+            // not to read as another site, and not to get in without a token.
+            let mark = Some(("x-sst-viewer", "b"));
+            let (_, v, _) = call(reqwest::Method::GET, "/admin/api/traces", VIEW_A, mark).await;
+            assert_eq!(events(&v), ["a_event"]);
+            let (status, _, _) = call(
+                reqwest::Method::GET,
+                "/admin/api/traces",
+                "not-a-token",
+                mark,
+            )
+            .await;
+            assert_eq!(status, 401);
+            let (_, v, _) = call(reqwest::Method::GET, "/admin/api/traces", TOKEN, mark).await;
+            assert_eq!(events(&v).len(), 3, "the admin stays the admin");
+
+            // The admin is never shown a site's secrets either, only that
+            // they are set; and a site saved from what was shown keeps them.
+            let (_, sites, text) = get("/admin/api/tenants", TOKEN).await;
+            assert!(!text.contains(VIEW_A) && !text.contains(VIEW_B) && !text.contains(SECRET_A));
+            let a = sites["tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == "a")
+                .unwrap();
+            assert_eq!(
+                (&a["proxy_secret_set"], &a["viewer_token_set"]),
+                (&json!(true), &json!(true))
+            );
+            let put = |body: Value| {
+                let r = http
+                    .put(format!("{base}/admin/api/tenants/a"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+                    .send();
+                async move {
+                    let r = r.await.unwrap();
+                    (r.status().as_u16(), r.text().await.unwrap())
+                }
+            };
+            let mut shown = a.clone();
+            shown["name"] = json!("Site A");
+            let (status, text) = put(shown.clone()).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(!text.contains(VIEW_A) && !text.contains(SECRET_A));
+            assert_eq!(get("/admin/api/traces", VIEW_A).await.0, 200);
+            // A viewer token can't be the admin token.
+            shown["viewer_token"] = json!(TOKEN);
+            assert_eq!(put(shown.clone()).await.0, 400);
+            // Removed, the token stops working at once.
+            shown["viewer_token"] = json!("");
+            assert_eq!(put(shown).await.0, 200);
+            assert_eq!(get("/admin/api/traces", VIEW_A).await.0, 401);
+        });
+        assert_eq!(
+            tenants.proxy_secret_for("a.example").as_deref(),
+            Some(SECRET_A)
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
