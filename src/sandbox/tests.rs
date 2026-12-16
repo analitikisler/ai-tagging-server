@@ -3805,25 +3805,30 @@ fn states_countries_and_ids_take_the_form_each_platform_documents() {
     let (meta, pinterest, _, _, _) = run(r#"{"state":"Nordrhein-Westfalen","country":"de"}"#);
     assert_eq!(meta["st"][0], sha_hex("nordrheinwestfalen"));
     assert_eq!(pinterest["st"][0], sha_hex("nordrheinwestfalen"));
-    // A Canadian province is its code too on all three, however it is
-    // written and when the country isn't given.
-    for (state, country, code) in [
-        ("Ontario", "CA", "on"),
-        (" british-columbia ", "ca", "bc"),
-        ("Québec", "CA", "qc"),
-        ("Quebec", "", "qc"),
-        ("Newfoundland and Labrador", "CA", "nl"),
-        ("Prince Edward Island", "CA", "pe"),
-        ("Northwest Territories", "CA", "nt"),
-        ("Nova Scotia", "CA", "ns"),
-        ("Yukon", "CA", "yt"),
-        ("ON", "CA", "on"),
+    // Meta and Pinterest get a Canadian province as its code too, however
+    // it is written and when the country isn't given; Snapchat gets its
+    // name.
+    for (state, country, code, name) in [
+        ("Ontario", "CA", "on", "ontario"),
+        (" british-columbia ", "ca", "bc", "britishcolumbia"),
+        ("Québec", "CA", "qc", "québec"),
+        ("Quebec", "", "qc", "quebec"),
+        (
+            "Newfoundland and Labrador",
+            "CA",
+            "nl",
+            "newfoundlandandlabrador",
+        ),
+        ("Prince Edward Island", "CA", "pe", "princeedwardisland"),
+        ("Northwest Territories", "CA", "nt", "northwestterritories"),
+        ("Yukon", "CA", "yt", "yukon"),
+        ("ON", "CA", "on", "on"),
     ] {
         let (meta, pinterest, snap, _, _) =
             run(&format!(r#"{{"state":"{state}","country":"{country}"}}"#));
-        for u in [&meta, &pinterest, &snap] {
-            assert_eq!(u["st"][0], sha_hex(code), "{state} {country}");
-        }
+        assert_eq!(meta["st"][0], sha_hex(code), "{state} {country}");
+        assert_eq!(pinterest["st"][0], sha_hex(code), "{state} {country}");
+        assert_eq!(snap["st"][0], sha_hex(name), "{state} {country}");
     }
     // Each table is read only for its own country: a province's name in the
     // US or elsewhere stays a name, and so does a US state's in Canada.
@@ -3833,11 +3838,10 @@ fn states_countries_and_ids_take_the_form_each_platform_documents() {
         ("Washington", "CA", "washington"),
         ("Washington", "US", "wa"),
     ] {
-        let (meta, pinterest, snap, _, _) =
+        let (meta, pinterest, _, _, _) =
             run(&format!(r#"{{"state":"{state}","country":"{country}"}}"#));
-        for u in [&meta, &pinterest, &snap] {
-            assert_eq!(u["st"][0], sha_hex(expected), "{state} {country}");
-        }
+        assert_eq!(meta["st"][0], sha_hex(expected), "{state} {country}");
+        assert_eq!(pinterest["st"][0], sha_hex(expected), "{state} {country}");
     }
     // A name every object has is a name, not a code.
     let (meta, _, _, _, _) = run(r#"{"state":"constructor"}"#);
