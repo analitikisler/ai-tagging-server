@@ -80,7 +80,7 @@ fetchExtra((x) => {
           user_agent: getEventData('user_agent'),
           ttp: getCookieValues('_ttp')[0],
           ttclid: queryParam('ttclid'),
-          external_id: hash(x.external_id || getEventData('user_id')),
+          external_id: hashExact(x.external_id || getEventData('user_id')),
           email: hash(x.email),
           phone: hashPhoneE164(x.phone),
         }),

@@ -40,7 +40,7 @@ fetchExtra((x) => {
   const userInfo = clean({
     firstName: plainValue(x.first_name),
     lastName: plainValue(x.last_name),
-    countryCode: x.country && makeString(x.country).length === 2 ? makeString(x.country).toUpperCase() : undefined,
+    countryCode: countryCode(x.country).toUpperCase() || undefined,
   });
   const value = numberOrUndefined(getEventData('value'));
   const currency = getEventData('currency');

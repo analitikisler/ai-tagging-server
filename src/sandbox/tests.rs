@@ -1646,7 +1646,8 @@ fn tiktok_sends_a_payment_with_its_own_shape() {
     assert_eq!(ev["event"], "CompletePayment");
     assert_eq!(ev["event_id"], "ev-1");
     assert_eq!(ev["user"]["ip"], "203.0.113.9");
-    assert_eq!(ev["user"]["external_id"], EMAIL_HASH);
+    // TikTok hashes the id as it is written, capitals included.
+    assert_eq!(ev["user"]["external_id"], sha_hex("User@Example.com"));
     assert_eq!(ev["page"]["url"], "https://example.com/thanks");
     assert_eq!(ev["properties"]["value"], 19.9);
     assert_eq!(ev["properties"]["currency"], "EUR");
@@ -2580,7 +2581,7 @@ fn google_ads_matches_on_user_data_without_a_click() {
     })).unwrap());
     c.compile().unwrap();
     let (engine, rec) = engine_answering(c, 200, GOOGLE_ANSWER);
-    let q = "v=2&tid=G-1&cid=1.2&en=generate_lead&ep.user_data.email_address=Jane.Doe%40GMail.com&ep.user_data.phone_number=%2B49%20170%201234567\
+    let q = "v=2&tid=G-1&cid=1.2&en=generate_lead&ep.user_data.email_address=Jane.Doe%2Bnews%40GMail.com&ep.user_data.phone_number=%2B49%20170%201234567\
              &ep.user_data.address.first_name=Jane&ep.user_data.address.last_name=Doe&ep.user_data.address.country=de&ep.user_data.address.postal_code=10115\
              &dl=https%3A%2F%2Fexample.com%2Fcontact&gcd=13r3r3r2r5l1";
     let r = engine.run(ga4_hit(q, ""));
@@ -2600,7 +2601,7 @@ fn google_ads_matches_on_user_data_without_a_click() {
     let ids = &ev["userData"]["userIdentifiers"];
     assert_eq!(
         ids[0]["emailAddress"], "d6117306485ed0e50afab3ac871e98f81699151f30281527d63ff5f233656c69",
-        "gmail dots removed"
+        "gmail dots and +tag removed"
     );
     assert_eq!(
         ids[1]["phoneNumber"], "b4267a2234e2072fa4d2e8d89fbe727c50fc414731d6ecacc2ed3d00f05038d1",
@@ -3596,7 +3597,9 @@ fn user_data_is_brought_to_each_platforms_form_before_hashing() {
     assert_eq!(meta["fn"][0], sha_hex("annemarie"));
     assert_eq!(meta["ln"][0], sha_hex("obrien"));
     assert_eq!(meta["ct"][0], sha_hex("stlouis"));
-    assert_eq!(meta["st"][0], sha_hex("newyork"));
+    // A US state is its two-letter code on all three.
+    assert_eq!(meta["st"][0], sha_hex("ny"));
+    assert_eq!(pinterest["st"][0], sha_hex("ny"));
     assert_eq!(meta["zp"][0], sha_hex("94035"));
     assert_eq!(meta["country"][0], sha_hex("us"));
     // Pinterest: the same places, names in lower case as they are.
@@ -3626,7 +3629,7 @@ fn user_data_is_brought_to_each_platforms_form_before_hashing() {
     );
     assert_eq!(meta["ct"][0], sha_hex("şanlıurfa"));
     assert_eq!(meta["zp"][0], sha_hex("00950"));
-    assert_eq!(meta["fn"][0], sha_hex("ayşe nur"));
+    assert_eq!(meta["fn"][0], sha_hex("ayşenur"));
 
     // Without a country code a national number is only its digits, and a
     // value that is already a digest is passed on.
@@ -3643,4 +3646,125 @@ fn user_data_is_brought_to_each_platforms_form_before_hashing() {
     // An international number never gets the code added.
     let (meta, _, _) = user(Some("49"), r#"{"phone":"+90 555 111 22 33"}"#);
     assert_eq!(meta["ph"][0], sha_hex("905551112233"));
+}
+
+/// The rules as the platforms' own documentation and libraries give them:
+/// a US state as its two-letter code, a country only as its ISO code, and
+/// each platform's own form of names, e-mail addresses and ids.
+#[test]
+fn states_countries_and_ids_take_the_form_each_platform_documents() {
+    let run = |answer: &str| {
+        let c = providers(
+            &[META, PINTEREST, SNAPCHAT, REDDIT, TIKTOK],
+            Some("https://shop.example/api/visitor"),
+        );
+        let (engine, rec) = engine_answering(c, 200, answer);
+        let r = engine.run(meta_hit(PURCHASE));
+        assert!(
+            r.tags[1..].iter().all(|t| t.outcome == TagOutcome::Success),
+            "{:?} {:?}",
+            r.tags,
+            r.logs
+        );
+        (
+            bodies(&rec, "https://graph.facebook.com")[0].1["data"][0]["user_data"].clone(),
+            bodies(&rec, "https://api.pinterest.com")[0].1["data"][0]["user_data"].clone(),
+            bodies(&rec, "https://tr.snapchat.com")[0].1["data"][0]["user_data"].clone(),
+            bodies(&rec, "https://ads-api.reddit.com")[0].1["data"]["events"][0]["user"].clone(),
+            bodies(&rec, "https://business-api.tiktok.com")[0].1["data"][0]["user"].clone(),
+        )
+    };
+
+    // A US state, however it is written, is its code; so is one whose
+    // country isn't given.
+    for (state, country, code) in [
+        ("California", "US", "ca"),
+        (" north-carolina ", "us", "nc"),
+        ("District of Columbia", "US", "dc"),
+        ("CA", "US", "ca"),
+        ("Texas", "", "tx"),
+    ] {
+        let (meta, pinterest, snap, _, _) =
+            run(&format!(r#"{{"state":"{state}","country":"{country}"}}"#));
+        for u in [&meta, &pinterest, &snap] {
+            assert_eq!(u["st"][0], sha_hex(code), "{state} {country}");
+        }
+    }
+    // A region of another country keeps its name: Georgia in the US is ga,
+    // a region called Georgia elsewhere is not.
+    let (meta, _, snap, _, _) = run(r#"{"state":"Georgia","country":"GE"}"#);
+    assert_eq!(meta["st"][0], sha_hex("georgia"));
+    assert_eq!(snap["st"][0], sha_hex("georgia"));
+    let (meta, pinterest, _, _, _) = run(r#"{"state":"Nordrhein-Westfalen","country":"de"}"#);
+    assert_eq!(meta["st"][0], sha_hex("nordrheinwestfalen"));
+    assert_eq!(pinterest["st"][0], sha_hex("nordrheinwestfalen"));
+    // A name every object has is a name, not a code.
+    let (meta, _, _, _, _) = run(r#"{"state":"constructor"}"#);
+    assert_eq!(meta["st"][0], sha_hex("constructor"));
+
+    // A country is sent as its two-letter code and not at all otherwise:
+    // the hash of a name matches nothing.
+    for (given, code) in [("DE", Some("de")), (" tr ", Some("tr")), ("UK", Some("gb"))] {
+        let (meta, pinterest, snap, _, _) = run(&format!(r#"{{"country":"{given}"}}"#));
+        for u in [&meta, &pinterest, &snap] {
+            assert_eq!(u["country"][0], sha_hex(code.unwrap()), "{given}");
+        }
+    }
+    for given in ["Germany", "United States", "DEU", "d1", "276"] {
+        let (meta, pinterest, snap, _, _) =
+            run(&format!(r#"{{"country":"{given}","city":"Berlin"}}"#));
+        for u in [&meta, &pinterest, &snap] {
+            assert!(u.get("country").is_none(), "{given}: {u}");
+            assert_eq!(u["ct"][0], sha_hex("berlin"));
+        }
+    }
+    // One that is already a digest is passed on.
+    let digest = sha_hex("de");
+    let (meta, _, _, _, _) = run(&format!(r#"{{"country":"{digest}","state":"{digest}"}}"#));
+    assert_eq!(meta["country"][0], digest);
+    assert_eq!(meta["st"][0], digest);
+
+    // Names: Meta and Snapchat without punctuation or spaces, letters
+    // beyond a to z kept; Pinterest in lower case as written.
+    let (meta, pinterest, snap, _, _) =
+        run(r#"{"first_name":" Mary Jane ","last_name":"O'Brien-Müller"}"#);
+    for u in [&meta, &snap] {
+        assert_eq!(u["fn"][0], sha_hex("maryjane"));
+        assert_eq!(u["ln"][0], sha_hex("obrienmüller"));
+    }
+    assert_eq!(pinterest["fn"][0], sha_hex("mary jane"));
+    assert_eq!(pinterest["ln"][0], sha_hex("o'brien-müller"));
+
+    // Reddit: the address without its "+tag" and the dots before the @,
+    // whatever the domain, and the phone number with its plus. The others
+    // get the address as written, in lower case.
+    let (meta, _, snap, reddit, tiktok) =
+        run(r#"{"email":" Jane.Q.Doe+shop@Example.com ","phone":"+49 170 1234567"}"#);
+    assert_eq!(reddit["email"], sha_hex("janeqdoe@example.com"));
+    assert_eq!(reddit["phone_number"], sha_hex("+491701234567"));
+    assert_eq!(meta["em"][0], sha_hex("jane.q.doe+shop@example.com"));
+    assert_eq!(snap["em"][0], sha_hex("jane.q.doe+shop@example.com"));
+    assert_eq!(tiktok["email"], sha_hex("jane.q.doe+shop@example.com"));
+    assert_eq!(meta["ph"][0], sha_hex("491701234567"));
+    assert_eq!(snap["ph"][0], sha_hex("491701234567"));
+    // An address that would be left with nothing before the @, or that
+    // isn't one, is hashed as it is; a digest is passed on.
+    let (_, _, _, reddit, _) = run(r#"{"email":"+tag@example.com"}"#);
+    assert_eq!(reddit["email"], sha_hex("+tag@example.com"));
+    let (_, _, _, reddit, _) = run(r#"{"email":"not.an.address"}"#);
+    assert_eq!(reddit["email"], sha_hex("not.an.address"));
+    let digest = sha_hex("jane@example.com");
+    let (_, _, _, reddit, _) = run(&format!(r#"{{"email":"{digest}","phone":"{digest}"}}"#));
+    assert_eq!(reddit["email"], digest);
+    assert_eq!(reddit["phone_number"], digest);
+
+    // TikTok hashes an external id as it is written, trimmed; the others
+    // in lower case.
+    let (meta, pinterest, _, _, tiktok) = run(r#"{"external_id":" Cust-7A "}"#);
+    assert_eq!(tiktok["external_id"], sha_hex("Cust-7A"));
+    assert_eq!(meta["external_id"][0], sha_hex("cust-7a"));
+    assert_eq!(pinterest["external_id"][0], sha_hex("cust-7a"));
+    let digest = sha_hex("cust-7a").to_uppercase();
+    let (_, _, _, _, tiktok) = run(&format!(r#"{{"external_id":"{digest}"}}"#));
+    assert_eq!(tiktok["external_id"], digest.to_lowercase());
 }
