@@ -2633,6 +2633,111 @@ fn google_ads_matches_on_user_data_without_a_click() {
     assert_eq!(bodies(&rec, "https://datamanager").len(), 1);
 }
 
+/// The expected forms are the ones the tests of Google's own Data Manager
+/// library give.
+#[test]
+fn google_ads_hashes_names_without_titles_and_suffixes() {
+    let enc = |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
+    // The address identifier a lead with these names is sent with, if any.
+    let address = |first: &str, last: &str| {
+        let mut c = Container::builtin();
+        c.tags.push(serde_json::from_value(json!({
+            "name": "Ads lead", "template": "google_ads",
+            "data": { "customer_id": "1", "conversion_action_id": "2", "client_id": "c", "client_secret": "s", "refresh_token": "r",
+                      "conversion_event": "generate_lead", "eventUserData": true }
+        })).unwrap());
+        c.compile().unwrap();
+        let (engine, rec) = engine_answering(c, 200, GOOGLE_ANSWER);
+        let q = format!(
+            "v=2&tid=G-1&cid=1.2&en=generate_lead&ep.user_data.email_address=jane%40example.com\
+             &ep.user_data.address.first_name={}&ep.user_data.address.last_name={}&ep.user_data.address.country=us\
+             &ep.user_data.address.postal_code=94045&dl=https%3A%2F%2Fexample.com%2Fcontact&gcd=13r3r3r2r5l1",
+            enc(first),
+            enc(last)
+        );
+        let r = engine.run(ga4_hit(&q, ""));
+        assert!(
+            r.tags.iter().all(|t| t.outcome == TagOutcome::Success),
+            "{:?} {:?}",
+            r.tags,
+            r.logs
+        );
+        let ids =
+            bodies(&rec, "https://datamanager")[0].1["events"][0]["userData"]["userIdentifiers"]
+                .clone();
+        assert_eq!(ids[0]["emailAddress"], sha_hex("jane@example.com"));
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .find_map(|i| i.get("address").cloned())
+    };
+
+    // A title in front of the given name goes, with its dot and only there.
+    for (first, expected) in [
+        (" Alex   ", "alex"),
+        (" Mr. Alex   ", "alex"),
+        (" Mrs. Alex   ", "alex"),
+        ("MS. Alex", "alex"),
+        (" Dr. Alex   ", "alex"),
+        (" Alex Dr.", "alex dr."),
+        (" Mralex   ", "mralex"),
+        ("Mr Alex", "mr alex"),
+        ("Mr.Alex", "mr.alex"),
+    ] {
+        let a = address(first, "Quinn").unwrap();
+        assert_eq!(a["givenName"], sha_hex(expected), "{first}");
+        assert_eq!(a["familyName"], sha_hex("quinn"), "{first}");
+    }
+    // Suffixes behind the family name go, each after a space or a comma.
+    for (last, expected) in [
+        (" Quinn   ", "quinn"),
+        ("Quinn-Alex", "quinn-alex"),
+        (" Quinn, Jr.   ", "quinn"),
+        (" Quinn,Jr.   ", "quinn"),
+        (" Quinn Sr.  ", "quinn"),
+        ("quinn, jr. dds", "quinn"),
+        ("quinn, jr., dds", "quinn"),
+        ("Boardds", "boardds"),
+        ("lacparm", "lacparm"),
+        ("Quinn III", "quinn"),
+        ("Quinn IV", "quinn"),
+        ("Quinn V", "quinn"),
+        ("Quinnvi", "quinnvi"),
+        ("Quinn Jr", "quinn jr"),
+        ("Quinn jr. , sr.", "quinn"),
+        ("Quinn jr.  , sr.", "quinn"),
+        ("Quinn , jr.", "quinn"),
+        (
+            "Quinn, Jr., Sr., 2nd, 3rd, II, III, IV, V, VI, CPA, DC, DDS, VM, JD, MD, PhD",
+            "quinn",
+        ),
+        ("Levi", "levi"),
+        ("MD", "md"),
+    ] {
+        let a = address("Alex", last).unwrap();
+        assert_eq!(a["familyName"], sha_hex(expected), "{last}");
+        assert_eq!(a["givenName"], sha_hex("alex"), "{last}");
+    }
+    // A name that is only a title or only suffixes is no name: the address
+    // is left out and the rest is still sent.
+    for (first, last) in [
+        (" Mr. ", "Quinn"),
+        ("Alex", ", Jr. "),
+        ("Alex", ",Jr.,DDS "),
+    ] {
+        assert!(address(first, last).is_none(), "{first} / {last}");
+    }
+    // Names that are already digests are passed on.
+    let digest = sha_hex("anything");
+    let a = address(&digest.to_uppercase(), &digest).unwrap();
+    assert_eq!(a["givenName"], digest);
+    assert_eq!(a["familyName"], digest);
+    // Many suffixes in a row, and a long name without one, are quick.
+    let stacked = format!("x{}", ", jr.".repeat(2000));
+    let a = address("Alex", &stacked).unwrap();
+    assert_eq!(a["familyName"], sha_hex("x"));
+}
+
 #[test]
 fn google_ads_reports_google_refusals() {
     let (engine, rec) = engine_answering(
@@ -3700,6 +3805,44 @@ fn states_countries_and_ids_take_the_form_each_platform_documents() {
     let (meta, pinterest, _, _, _) = run(r#"{"state":"Nordrhein-Westfalen","country":"de"}"#);
     assert_eq!(meta["st"][0], sha_hex("nordrheinwestfalen"));
     assert_eq!(pinterest["st"][0], sha_hex("nordrheinwestfalen"));
+    // Meta and Pinterest get a Canadian province as its code too, however
+    // it is written and when the country isn't given; Snapchat gets its
+    // name.
+    for (state, country, code, name) in [
+        ("Ontario", "CA", "on", "ontario"),
+        (" british-columbia ", "ca", "bc", "britishcolumbia"),
+        ("Québec", "CA", "qc", "québec"),
+        ("Quebec", "", "qc", "quebec"),
+        (
+            "Newfoundland and Labrador",
+            "CA",
+            "nl",
+            "newfoundlandandlabrador",
+        ),
+        ("Prince Edward Island", "CA", "pe", "princeedwardisland"),
+        ("Northwest Territories", "CA", "nt", "northwestterritories"),
+        ("Yukon", "CA", "yt", "yukon"),
+        ("ON", "CA", "on", "on"),
+    ] {
+        let (meta, pinterest, snap, _, _) =
+            run(&format!(r#"{{"state":"{state}","country":"{country}"}}"#));
+        assert_eq!(meta["st"][0], sha_hex(code), "{state} {country}");
+        assert_eq!(pinterest["st"][0], sha_hex(code), "{state} {country}");
+        assert_eq!(snap["st"][0], sha_hex(name), "{state} {country}");
+    }
+    // Each table is read only for its own country: a province's name in the
+    // US or elsewhere stays a name, and so does a US state's in Canada.
+    for (state, country, expected) in [
+        ("Ontario", "US", "ontario"),
+        ("Manitoba", "DE", "manitoba"),
+        ("Washington", "CA", "washington"),
+        ("Washington", "US", "wa"),
+    ] {
+        let (meta, pinterest, _, _, _) =
+            run(&format!(r#"{{"state":"{state}","country":"{country}"}}"#));
+        assert_eq!(meta["st"][0], sha_hex(expected), "{state} {country}");
+        assert_eq!(pinterest["st"][0], sha_hex(expected), "{state} {country}");
+    }
     // A name every object has is a name, not a code.
     let (meta, _, _, _, _) = run(r#"{"state":"constructor"}"#);
     assert_eq!(meta["st"][0], sha_hex("constructor"));

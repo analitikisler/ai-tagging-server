@@ -123,11 +123,23 @@ const US_STATES = {
   tennessee: 'tn', texas: 'tx', utah: 'ut', vermont: 'vt', virginia: 'va', washington: 'wa',
   westvirginia: 'wv', wisconsin: 'wi', wyoming: 'wy',
 };
-const hashState = (v, country) => hashAs(v, (s) => {
+// Meta's own parameter library gives a Canadian province its two-letter
+// code as well ("British Columbia" is bc, "Québec" is qc), and Pinterest
+// asks for a state as a two-letter code whatever the country, so the Meta
+// and Pinterest tags ask for that with `canada`. The names are read as
+// provinces unless the visitor's country is known to be another one.
+const CA_PROVINCES = {
+  alberta: 'ab', britishcolumbia: 'bc', manitoba: 'mb', newbrunswick: 'nb', newfoundlandandlabrador: 'nl',
+  northwestterritories: 'nt', novascotia: 'ns', nunavut: 'nu', ontario: 'on', princeedwardisland: 'pe',
+  quebec: 'qc', québec: 'qc', saskatchewan: 'sk', yukon: 'yt',
+};
+const hashState = (v, country, canada) => hashAs(v, (s) => {
   const name = lettersOnly(s);
   const where = countryCode(country);
-  const code = !where || where === 'us' ? US_STATES[name] : undefined;
-  return typeof code === 'string' ? code : name;
+  const us = !where || where === 'us' ? US_STATES[name] : undefined;
+  if (typeof us === 'string') return us;
+  const ca = canada && (!where || where === 'ca') ? CA_PROVINCES[name] : undefined;
+  return typeof ca === 'string' ? ca : name;
 });
 // A postcode: lower case, no spaces and no dashes ("M1 1AE" is m11ae,
 // "00-950" is 00950), and the five digits of a US ZIP+4 ("94035-1234" is

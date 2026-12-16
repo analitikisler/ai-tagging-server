@@ -131,6 +131,33 @@ const googleEmail = (v) => {
   return sha256Sync(s, { outputEncoding: 'hex' });
 };
 const googlePhone = hashPhoneE164;
+// Names, as Google's own Data Manager library brings them to form before
+// hashing. A given name loses a title in front of it, which counts only
+// with its dot: "Mr. Alex" is alex, "Mralex" stays. A family name loses the
+// suffixes behind it, each set off by a space or a comma: "Quinn, Jr." and
+// "Quinn III" are quinn; "Quinn Jr" (no dot) and "Levi" stay. A name that
+// is nothing but a title or a suffix gives no hash.
+const GOOGLE_TITLES = /^(?:mr|mrs|ms|dr)\.(?:\s|$)/;
+const GOOGLE_SUFFIXES = ['iii', 'jr.', 'sr.', '2nd', '3rd', 'cpa', 'dds', 'phd', 'ii', 'iv', 'vi', 'dc', 'vm', 'jd', 'md', 'v'];
+const isSpace = (c) => /\s/.test(c);
+const googleGivenName = (v) => hashAs(v, (s) => s.replace(GOOGLE_TITLES, '').trim());
+const googleFamilyName = (v) => hashAs(v, (s) => {
+  let end = s.length;
+  while (end > 0) {
+    let suffixEnd = end;
+    while (suffixEnd > 0 && isSpace(s.charAt(suffixEnd - 1))) suffixEnd--;
+    const at = suffixEnd;
+    const suffix = GOOGLE_SUFFIXES.filter((x) => at >= x.length && s.substring(at - x.length, at) === x)[0];
+    if (!suffix) break;
+    const suffixStart = suffixEnd - suffix.length;
+    let sepStart = suffixStart;
+    while (sepStart > 0 && isSpace(s.charAt(sepStart - 1))) sepStart--;
+    if (sepStart > 0 && s.charAt(sepStart - 1) === ',') end = sepStart - 1;
+    else if (sepStart < suffixStart) end = sepStart;
+    else break;
+  }
+  return s.substring(0, end).trim();
+});
 
 // An access token from the refresh token, kept until a minute before it ends.
 const withToken = (then, fail) => {
@@ -166,8 +193,10 @@ fetchExtra((x) => {
   if (phone) ids.push({ phoneNumber: phone });
   // An address counts only whole: both names, the country and the postcode.
   const country = countryCode(x.country).toUpperCase();
-  if (x.first_name && x.last_name && country.length === 2 && x.zip) {
-    ids.push({ address: { givenName: hash(x.first_name), familyName: hash(x.last_name), regionCode: country, postalCode: makeString(x.zip).trim() } });
+  const givenName = googleGivenName(x.first_name);
+  const familyName = googleFamilyName(x.last_name);
+  if (givenName && familyName && country.length === 2 && x.zip) {
+    ids.push({ address: { givenName: givenName, familyName: familyName, regionCode: country, postalCode: makeString(x.zip).trim() } });
   }
   if (!c && !ids.length) {
     logToConsole('not sent: no ad click and no user data to match the conversion with');
